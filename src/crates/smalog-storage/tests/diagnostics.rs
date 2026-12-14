@@ -543,7 +543,9 @@ async fn enabling_compression_preserves_legacy_rows_and_cursors() {
     db.enable_diagnostics().await.unwrap();
     db.enable_diagnostics().await.unwrap();
     let new = transmission(2_000, "bt", "ok");
-    db.write_transmissions(&[new.clone()]).await.unwrap();
+    db.write_transmissions(std::slice::from_ref(&new))
+        .await
+        .unwrap();
     let entries = db.read_transmissions(&newest_first(10)).await.unwrap();
     assert_eq!(entries[0].sequence, 43);
     assert_eq!(entries[0].row, new);

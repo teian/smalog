@@ -64,6 +64,7 @@ struct Device {
     serial: u32,
     password: String,
     user_group: UserGroup,
+    logged_in: bool,
 }
 
 /// Ethernet (Speedwire/UDP) connector over one shared socket.
@@ -72,6 +73,8 @@ pub struct SpeedwireConnection {
     app_serial: u32,
     pckt_id: u16,
     devices: Vec<Device>,
+    pending: Vec<SpeedwireInverterSpec>,
+    retry_unavailable: bool,
 }
 
 impl SpeedwireConnection {
@@ -79,79 +82,105 @@ impl SpeedwireConnection {
     /// directly, address-less specs are matched to discovered devices by
     /// serial.
     pub async fn connect(specs: Vec<SpeedwireInverterSpec>) -> Result<SpeedwireConnection> {
+        let mut connection = Self::connect_retrying(specs).await?;
+        connection.resolve_pending(false).await?;
+        connection.retry_unavailable = false;
+        Ok(connection)
+    }
+
+    /// Bind without requiring the configured devices to be reachable at startup.
+    pub async fn connect_retrying(specs: Vec<SpeedwireInverterSpec>) -> Result<Self> {
         let app_serial = gen_session_id();
         let conn = SpeedwireSocket::open(app_serial).await?;
         debug!(app_serial, "speedwire socket ready");
-        let mut c = SpeedwireConnection {
+        Ok(Self {
             conn,
             app_serial,
             pckt_id: 0,
             devices: Vec::new(),
-        };
+            pending: specs,
+            retry_unavailable: true,
+        })
+    }
 
-        // Discover once if any spec needs it.
-        let mut discovered: Vec<(String, u16, u32)> = Vec::new();
-        if specs.iter().any(|s| s.address.is_none()) {
-            for ip in c.scan().await? {
-                match c.identify_at(&ip).await {
-                    Ok((susy_id, serial)) => discovered.push((ip, susy_id, serial)),
-                    Err(e) => warn!(ip = %ip, error = %e, "device did not identify"),
-                }
-            }
-        }
-
-        for spec in specs {
-            let (ip, susy_id, serial) = match &spec.address {
-                Some(addr) => {
-                    let (susy_id, serial) = c.identify_at(addr).await.map_err(|e| {
-                        Error::Protocol(format!("cannot identify inverter at {addr}: {e}"))
-                    })?;
-                    (addr.clone(), susy_id, serial)
-                }
-                None => {
-                    let want = spec.serial.ok_or_else(|| {
-                        Error::Protocol("inverter needs address or serial".into())
-                    })?;
-                    match discovered.iter().find(|(_, _, s)| *s == want) {
-                        Some((ip, susy_id, serial)) => (ip.clone(), *susy_id, *serial),
-                        None => {
-                            return Err(Error::Protocol(format!(
-                                "inverter with serial {want} not found via discovery"
-                            )))
+    async fn resolve_pending(&mut self, tolerate_errors: bool) -> Result<()> {
+        let mut discovered = Vec::new();
+        if self.pending.iter().any(|spec| spec.address.is_none()) {
+            match self.scan().await {
+                Ok(addresses) => {
+                    for ip in addresses {
+                        match self.identify_at(&ip).await {
+                            Ok((susy_id, serial)) => discovered.push((ip, susy_id, serial)),
+                            Err(error) => warn!(%ip, %error, "device did not identify"),
                         }
                     }
                 }
-            };
-            if let Some(want) = spec.serial {
-                if want != serial {
-                    return Err(Error::Protocol(format!(
-                        "inverter at {ip} has serial {serial}, config says {want}"
-                    )));
-                }
+                Err(error) if tolerate_errors => warn!(%error, "inverter discovery failed"),
+                Err(error) => return Err(error),
             }
-            debug!(ip = %ip, susy_id, serial, "inverter registered");
-            c.devices.push(Device {
-                ip,
-                susy_id,
-                serial,
-                password: spec.password,
-                user_group: spec.user_group,
-            });
         }
-        Ok(c)
+        for spec in std::mem::take(&mut self.pending) {
+            match self.resolve_device(&spec, &discovered).await {
+                Ok(device) => self.devices.push(device),
+                Err(error) if tolerate_errors => {
+                    warn!(%error, "inverter unavailable; will retry");
+                    self.pending.push(spec);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    async fn resolve_device(
+        &mut self,
+        spec: &SpeedwireInverterSpec,
+        discovered: &[(String, u16, u32)],
+    ) -> Result<Device> {
+        let (ip, susy_id, serial) = match &spec.address {
+            Some(ip) => {
+                let (susy_id, serial) = self.identify_at(ip).await.map_err(|error| {
+                    Error::Protocol(format!("cannot identify inverter at {ip}: {error}"))
+                })?;
+                (ip.clone(), susy_id, serial)
+            }
+            None => {
+                let serial = spec
+                    .serial
+                    .ok_or_else(|| Error::Protocol("inverter needs address or serial".into()))?;
+                discovered
+                    .iter()
+                    .find(|(_, _, found)| *found == serial)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::Protocol(format!(
+                            "inverter with serial {serial} not found via discovery"
+                        ))
+                    })?
+            }
+        };
+        if let Some(expected) = spec.serial {
+            if expected != serial {
+                return Err(Error::Protocol(format!(
+                    "inverter at {ip} has serial {serial}, config says {expected}"
+                )));
+            }
+        }
+        debug!(%ip, susy_id, serial, "inverter registered");
+        Ok(Device {
+            ip,
+            susy_id,
+            serial,
+            password: spec.password.clone(),
+            user_group: spec.user_group,
+            logged_in: false,
+        })
     }
 
     /// Scan the multicast group and identify responders — for the
     /// `discover` command.
     pub async fn discover() -> Result<Vec<DeviceId>> {
-        let app_serial = gen_session_id();
-        let conn = SpeedwireSocket::open(app_serial).await?;
-        let mut c = SpeedwireConnection {
-            conn,
-            app_serial,
-            pckt_id: 0,
-            devices: Vec::new(),
-        };
+        let mut c = Self::connect_retrying(Vec::new()).await?;
         let mut out = Vec::new();
         for ip in c.scan().await? {
             match c.identify_at(&ip).await {
@@ -492,8 +521,10 @@ impl Connection for SpeedwireConnection {
     }
 
     fn devices(&self) -> Vec<DeviceId> {
+        let login_complete = self.retry_unavailable && self.devices.iter().any(|d| d.logged_in);
         self.devices
             .iter()
+            .filter(|device| !login_complete || device.logged_in)
             .map(|d| DeviceId {
                 susy_id: d.susy_id,
                 serial: d.serial,
@@ -515,7 +546,10 @@ impl Connection for SpeedwireConnection {
     }
 
     async fn begin(&mut self) -> Result<()> {
-        Ok(()) // persistent socket; nothing to (re)establish
+        if self.retry_unavailable && !self.pending.is_empty() {
+            self.resolve_pending(true).await?;
+        }
+        Ok(())
     }
 
     async fn login_all(&mut self) -> Result<()> {
@@ -530,8 +564,19 @@ impl Connection for SpeedwireConnection {
                     d.password.clone(),
                 )
             };
-            self.login_dev(&ip, susy, serial, group, &pw).await?;
-            debug!(serial, "logon OK");
+            match self.login_dev(&ip, susy, serial, group, &pw).await {
+                Ok(()) => {
+                    self.devices[i].logged_in = true;
+                    debug!(serial, "logon OK");
+                }
+                Err(error) if self.retry_unavailable => {
+                    warn!(serial, %error, "inverter logon failed")
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if self.retry_unavailable && !self.devices.iter().any(|device| device.logged_in) {
+            return Err(Error::Protocol("no Ethernet inverter available".into()));
         }
         Ok(())
     }
@@ -545,6 +590,9 @@ impl Connection for SpeedwireConnection {
     ) -> Result<RequestReply> {
         let mut reply = RequestReply::default();
         for i in 0..self.devices.len() {
+            if self.retry_unavailable && !self.devices[i].logged_in {
+                continue;
+            }
             let (ip, susy, serial) = {
                 let d = &self.devices[i];
                 (d.ip.clone(), d.susy_id, d.serial)
@@ -568,6 +616,10 @@ impl Connection for SpeedwireConnection {
 
     async fn end(&mut self) {
         for i in 0..self.devices.len() {
+            let logged_in = std::mem::take(&mut self.devices[i].logged_in);
+            if self.retry_unavailable && !logged_in {
+                continue;
+            }
             let (ip, serial) = {
                 let d = &self.devices[i];
                 (d.ip.clone(), d.serial)

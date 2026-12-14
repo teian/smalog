@@ -338,6 +338,11 @@ impl Collector {
         self.inverters.clone()
     }
 
+    /// Iterate over the latest polled devices without cloning their archives.
+    pub fn current_inverters(&self) -> impl Iterator<Item = &InverterData> {
+        self.inverters.iter()
+    }
+
     /// One full cycle: begin session → login → query sequence →
     /// (optional) archives → logoff. Returns a snapshot of all inverters.
     pub async fn cycle(
@@ -353,7 +358,15 @@ impl Collector {
         // a failed login must not leave Bluetooth or a partially logged-in
         // multi-inverter connection behind for the next poll cycle.
         let res = match self.login_recorded().await {
-            Ok(()) => self.run(fetch_day, daily).await,
+            Ok(()) => {
+                let available = self.connector.devices();
+                self.inverters.retain(|inverter| {
+                    available
+                        .iter()
+                        .any(|device| device.serial == inverter.serial)
+                });
+                self.run(fetch_day, daily).await
+            }
             Err(error) => Err(error),
         };
         self.end_recorded().await;

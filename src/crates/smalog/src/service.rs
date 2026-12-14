@@ -58,6 +58,7 @@ struct InverterStatus {
 
 pub struct Service {
     config: Config,
+    alerts: Option<crate::alerts::Monitor>,
     tz: Tz,
     collectors: Vec<ConfiguredCollector>,
     db: Arc<Db>,
@@ -71,6 +72,7 @@ pub struct Service {
 
 struct ConfiguredCollector {
     target: String,
+    bluetooth: bool,
     collector: Collector,
 }
 
@@ -122,6 +124,7 @@ impl Service {
         };
         Ok(Service {
             config,
+            alerts: None,
             tz,
             collectors,
             db,
@@ -171,8 +174,11 @@ impl Service {
                 .map(inverter_target)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let connector: Box<dyn Connection> =
-                Box::new(SpeedwireConnection::connect(ethernet_specs).await?);
+            let connector: Box<dyn Connection> = if config.alerts.enabled() {
+                Box::new(SpeedwireConnection::connect_retrying(ethernet_specs).await?)
+            } else {
+                Box::new(SpeedwireConnection::connect(ethernet_specs).await?)
+            };
             let collector = match &diagnostics {
                 Some(queue) => Collector::with_sink(
                     connector,
@@ -183,7 +189,11 @@ impl Service {
                 None => Collector::new(connector, tz, options),
             }
             .with_query_support(support.clone());
-            collectors.push(ConfiguredCollector { target, collector });
+            collectors.push(ConfiguredCollector {
+                target,
+                bluetooth: false,
+                collector,
+            });
         }
         for inverter in config
             .inverters
@@ -203,7 +213,11 @@ impl Service {
                 None => Collector::new(Box::new(bluetooth), tz, options),
             }
             .with_query_support(support.clone());
-            collectors.push(ConfiguredCollector { target, collector });
+            collectors.push(ConfiguredCollector {
+                target,
+                bluetooth: true,
+                collector,
+            });
         }
         Ok(collectors)
     }
@@ -241,6 +255,7 @@ impl Service {
 
     /// Main loop: run until SIGINT/SIGTERM.
     pub async fn run(mut self) -> Result<()> {
+        self.alerts = crate::alerts::Monitor::start(&self.config, self.db.clone(), self.tz).await?;
         // The writer owns every database round trip for diagnostics, so a
         // slow or failing database can never reach the poll loop below.
         let shutdown = Shutdown::new();
@@ -320,6 +335,9 @@ impl Service {
             st.is_light = light;
         }
         if !light && !self.config.service.poll_at_night {
+            if let Some(alerts) = &mut self.alerts {
+                alerts.skip();
+            }
             info!("it's dark — skipping poll");
             return;
         }
@@ -345,9 +363,26 @@ impl Service {
             site_consumption: None,
         };
         let mut errors = Vec::new();
+        let mut live = Vec::new();
         let mut successful_collectors = 0usize;
         for configured in &mut self.collectors {
-            match configured.collector.cycle_observations(true, daily).await {
+            let collected = configured.collector.cycle_observations(true, daily).await;
+            // Canonical conversion happens after the wire queries. A conversion
+            // error does not invalidate independently decoded live fields.
+            if self.alerts.is_some()
+                && (collected.is_ok()
+                    || matches!(collected, Err(smalog_connection::Error::Observation(_))))
+            {
+                live.extend(configured.collector.current_inverters().map(|inverter| {
+                    crate::alerts::Reading {
+                        bluetooth: configured.bluetooth,
+                        address: inverter.ip.clone(),
+                        serial: inverter.serial,
+                        spot: inverter.live_spot.clone(),
+                    }
+                }));
+            }
+            match collected {
                 Ok(mut collected) => {
                     Self::apply_configured_names(&self.config, &mut collected.inverters);
                     fresh_cycle.observed_at = collected.observed_at;
@@ -371,6 +406,11 @@ impl Service {
                     }
                 }
             }
+        }
+        if let Some(alerts) = &mut self.alerts {
+            alerts
+                .observe(observed_at.get(), Utc::now().timestamp(), &live)
+                .await;
         }
         if successful_collectors > 0 {
             if daily.is_some() && errors.is_empty() {

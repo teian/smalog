@@ -600,6 +600,8 @@ async fn only_required_indexes_exist_and_range_queries_use_them() {
             "inverter_events_inverter_time_idx",
             "inverter_measurements_inverter_time_uq",
             "inverter_measurements_time_inverter_idx",
+            "pv_alert_outbox_due",
+            "pv_alert_outbox_order",
         ]
     );
 

@@ -1,3 +1,13 @@
+smalog (0.5.0-1) unstable; urgency=medium
+
+  * Add independent email alerts for missing live PV data and weather-based
+    underproduction, with configurable targets and confirmation thresholds.
+  * Group simultaneous alerts by recipient, limit repeated alarms to one per
+    24 hours per rule, and send confirmed recoveries without that delay.
+  * Persist notification delivery and retry state in SQLite and PostgreSQL.
+
+ -- Frank Gehann <fg@fgehann.de>  Mon, 14 Dec 2026 19:23:39 +0100
+
 smalog (0.4.0-1) unstable; urgency=medium
 
   * Compress new inverter communication log details and retain them for

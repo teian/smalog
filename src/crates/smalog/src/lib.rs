@@ -8,6 +8,7 @@
 //! This is an independent implementation rather than a 1:1 SBFspot port.
 //! Licensed under the EUPL-1.2.
 
+pub mod alerts;
 pub mod applog;
 pub mod config;
 pub mod daylight;

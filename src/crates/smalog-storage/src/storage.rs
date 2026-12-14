@@ -152,6 +152,9 @@ macro_rules! with_pool {
     };
 }
 
+mod alerts;
+pub use alerts::AlertMail;
+
 macro_rules! write_poll_body {
     ($pool:expr, $database:ty, $identity:expr, $measurement:expr) => {{
         let identity = $identity;

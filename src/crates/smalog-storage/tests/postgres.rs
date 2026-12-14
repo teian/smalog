@@ -768,6 +768,8 @@ async fn postgres_schema_v1_contract() {
             "migration_runs",
             "migration_staged_rows",
             "mppt_measurements",
+            "pv_alert_outbox",
+            "pv_alert_rules",
             "schema_metadata",
             "site_consumption_measurements",
         ]
@@ -1034,6 +1036,8 @@ async fn postgres_schema_v1_contract() {
             "inverter_events_inverter_time_idx",
             "inverter_measurements_inverter_time_uq",
             "inverter_measurements_time_inverter_idx",
+            "pv_alert_outbox_due",
+            "pv_alert_outbox_order",
         ]
     );
 

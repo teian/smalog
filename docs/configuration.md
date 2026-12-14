@@ -106,6 +106,64 @@ url = "sqlite:///var/lib/smalog/smalog.db"
 daily_statistics = false
 ```
 
+## `[alerts]`
+
+Enable `missing_data` to check every configured inverter during production hours.
+Add `missing_trackers` entries with an inverter name and a numbered DC tracker
+to check individual channels. Smalog uses values reported by the inverter for
+these checks. Valid zero watts count as a reading. Older inverters that only
+report DC voltage and current do not qualify for DC power monitoring. A tracker
+that combines parallel strings exposes their combined power.
+
+Enable `underproduction` independently to compare hourly live energy (Wh) with a
+weather-based forecast. Both switches default to `false`. A configured local
+`production_start` and `production_end` take precedence over the calculated
+sunrise and sunset with `start_margin_minutes` on either side. Use the same
+time zone as `service.timezone`. Smalog evaluates completed polls, so the
+normal polling schedule also affects when measurements are available.
+`confirm` and `recover` count consecutive polls for missing data and consecutive
+hourly windows for underproduction. They default to 3 and 2, respectively.
+
+Set `[alerts.smtp]` with a relay host, sender and at least one recipient. SMTP
+uses certificate-validated TLS on port 465 by default. For mandatory STARTTLS,
+set `starttls = true` (default port 587 in that mode). Use environment variable
+substitution for credentials. The service persists undelivered messages in the
+database and retries failed recipients independently. Alarms that become due
+together are grouped into one email per recipient, with a two-second gathering
+window for newly queued alarms and up to 50 entries per email. Recoveries
+already due together are grouped separately and have no gathering delay.
+For a given device or
+tracker, fault type and recipient, the relay accepts at most one alarm in a
+rolling 24-hour period. The last alarm delivery is recorded in the database
+and survives restarts. Confirmed recovery after a notified fault is queued
+for immediate delivery even during the cooldown. If the original alarm still
+awaits delivery, the recovery follows it. A brief recurrence whose alarm was
+suppressed does not generate another recovery message. An uninterrupted fault
+does not generate automatic daily reminders. Restart the service after
+editing its config. Disabling a check discards its pending mail and open incidents.
+
+For underproduction, set the plant latitude and longitude and provide
+`[alerts.forecast]` and at least one `[[alerts.forecast.targets]]` entry. Each
+target names an inverter. An AC target sets `ac_limit_w` and lists the generator
+surfaces contributing to that inverter. A DC target sets `tracker` and lists the
+surfaces connected to that channel. For each surface set capacity in Wp, `tilt`
+in degrees from horizontal, `azimuth` in degrees from south (east −90°, west +90°)
+and `efficiency` as a fraction greater than zero and at most one. Set
+`service.interval` to at most 1800 seconds. A shorter interval improves coverage.
+
+The default forecast source is the [Open-Meteo Single Runs API](https://open-meteo.com/en/docs/single-runs-api)
+with ECMWF IFS. You can set an HTTPS `endpoint` compatible with this API and an
+`api_key` for your account. The selected model run supplies mean irradiance on each
+configured plane. Smalog scales by rated capacity and efficiency and applies the
+AC cap to the combined estimate. The forecast must be available before the hour
+begins. Smalog skips hours with less than 90% valid live coverage, with an unavailable
+or stale forecast, or with expected energy below `minimum_wh`. The alarm and
+recovery ratios are fractions of that hour's forecast. Choose thresholds with
+room for shading, snow and normal forecast errors.
+
+See [config.example.toml](../config.example.toml) for a complete configuration
+example. Use `smalog --config config.toml check-config` to validate it.
+
 ## `[archive]`
 
 Optional. Controls the once-per-day historical backfill (see

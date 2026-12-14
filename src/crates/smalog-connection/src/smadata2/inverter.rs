@@ -179,6 +179,8 @@ pub struct InverterData {
 
     /// Total AC power (W).
     pub total_pac: i32,
+    /// Presence and raw values from the current live query sequence.
+    pub live_spot: LiveSpot,
     /// AC power, phase 1 (W).
     pub pac1: i32,
     /// AC power, phase 2 (W).
@@ -270,6 +272,33 @@ pub struct InverterData {
     pub cal_efficiency: f32,
 }
 
+/// Valid live fields received during the current query sequence.
+#[derive(Debug, Clone, Default)]
+pub struct LiveSpot {
+    /// At least one valid spot reading was received.
+    pub received: bool,
+    /// Measured AC total, when reported by the inverter.
+    pub total_ac_w: Option<i32>,
+    /// Individually reported phase power values.
+    pub phase_ac_w: [Option<i32>; 3],
+    /// Reported DC power in watts by tracker number.
+    pub tracker_w: BTreeMap<u8, i32>,
+}
+
+impl LiveSpot {
+    /// AC total or the sum of available phase readings.
+    pub fn ac_w(&self) -> Option<i64> {
+        self.total_ac_w.map(i64::from).or_else(|| {
+            self.phase_ac_w
+                .iter()
+                .flatten()
+                .copied()
+                .map(i64::from)
+                .reduce(|a, b| a + b)
+        })
+    }
+}
+
 impl InverterData {
     /// A freshly-reset inverter at `ip`, without synthetic MPP trackers.
     pub fn new(ip: String) -> Self {
@@ -288,6 +317,7 @@ impl InverterData {
             sleep_time: 0,
             mpp: BTreeMap::new(),
             total_pac: 0,
+            live_spot: LiveSpot::default(),
             pac1: 0,
             pac2: 0,
             pac3: 0,

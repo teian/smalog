@@ -34,6 +34,8 @@ pub struct Config {
     pub mqtt: MqttConfig,
     #[serde(default)]
     pub csv: CsvConfig,
+    #[serde(default)]
+    pub alerts: crate::alerts::config::AlertsConfig,
     /// SBFspot `Locale`: language for event texts and CSV headers. One of
     /// en-US, de-DE, es-ES, fr-FR, it-IT, nl-NL (or the bare language
     /// code, e.g. "de"). Default en-US.
@@ -428,6 +430,7 @@ impl Config {
             return Err(Error::Config("plant.sun_rs_offset > 3600".into()));
         }
         self.timezone()?;
+        self.alerts.validate(self)?;
         if smalog_connection::smadata2::tags::Locale::parse(&self.locale).is_none() {
             return Err(Error::Config(format!(
                 "unknown locale {:?} (use en-US, de-DE, es-ES, fr-FR, it-IT or nl-NL)",

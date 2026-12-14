@@ -101,6 +101,53 @@ fn decode_record(rec: &[u8], recordsize: usize, inv: &mut InverterData) {
         0
     };
 
+    // Retain presence separately from the legacy zero-filled snapshot.
+    let numeric32 = recordsize != 16 && data_type != DT_STRING && data_type != DT_STATUS;
+    if numeric32 {
+        let raw = get_long(rec, 16);
+        if raw != NAN_S32 && raw as u32 != NAN_U32 {
+            let spot = &mut inv.live_spot;
+            spot.received |= match lri_code {
+                lri::GRID_MS_TOT_W => {
+                    spot.total_ac_w = Some(raw);
+                    true
+                }
+                lri::GRID_MS_WPHS_A => {
+                    spot.phase_ac_w[0] = Some(raw);
+                    true
+                }
+                lri::GRID_MS_WPHS_B => {
+                    spot.phase_ac_w[1] = Some(raw);
+                    true
+                }
+                lri::GRID_MS_WPHS_C => {
+                    spot.phase_ac_w[2] = Some(raw);
+                    true
+                }
+                lri::DC_MS_WATT if cls != 0 => {
+                    spot.tracker_w.insert(cls, raw);
+                    true
+                }
+                lri::DC_MS_VOL
+                | lri::DC_MS_AMP
+                | lri::GRID_MS_HZ
+                | lri::GRID_MS_PH_VPHS_A
+                | lri::GRID_MS_PH_VPHS_B
+                | lri::GRID_MS_PH_VPHS_C
+                | lri::COOLSYS_TMP_NOM
+                | lri::BAT_CHA_STT
+                | lri::METERING_GRID_MS_TOT_W_OUT
+                | lri::METERING_GRID_MS_TOT_W_IN => true,
+                _ => false,
+            };
+        }
+    } else if recordsize == 16
+        && matches!(lri_code, lri::METERING_TOT_WH_OUT | lri::METERING_DY_WH_OUT)
+    {
+        let raw = get_longlong(rec, 8);
+        inv.live_spot.received |= raw != NAN_S64 && raw as u64 != NAN_U64;
+    }
+
     match lri_code {
         lri::GRID_MS_TOT_W => {
             inv.total_pac = v32;
@@ -179,5 +226,29 @@ fn decode_record(rec: &[u8], recordsize: usize, inv: &mut InverterData) {
         other => {
             trace!(lri = format!("{other:#010X}"), "ignored record");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_power_distinguishes_sma_sentinel_from_zero() {
+        let mut inverter = InverterData::new(String::new());
+        let mut dc = [0_u8; 28];
+        dc[..4].copy_from_slice(&(lri::DC_MS_WATT | 1).to_le_bytes());
+        dc[16..20].copy_from_slice(&NAN_S32.to_le_bytes());
+        decode_record(&dc, dc.len(), &mut inverter);
+        assert!(inverter.live_spot.tracker_w.is_empty());
+        assert!(!inverter.live_spot.received);
+        assert_eq!(inverter.mpp[&1].pdc, 0);
+
+        dc[16..20].copy_from_slice(&0_i32.to_le_bytes());
+        decode_record(&dc, dc.len(), &mut inverter);
+        assert_eq!(inverter.live_spot.tracker_w.get(&1), Some(&0));
+        assert!(inverter.live_spot.received);
+        inverter.reset_spot();
+        assert!(inverter.live_spot.tracker_w.is_empty());
     }
 }

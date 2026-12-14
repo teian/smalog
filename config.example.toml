@@ -183,3 +183,44 @@ retain = true
 # regardless of section. Keep secret lines (e.g. the commented MQTT and
 # Bluetooth passwords above) commented until you use them, so the file
 # loads without those variables set.
+
+# Optional email alerts. Both checks default to false and can be enabled separately.
+# At most one alarm per fault type, target and recipient in any 24-hour period.
+# Recovery notifications are sent after confirmed recovery without that delay.
+# [alerts]
+# missing_data = true
+# underproduction = false
+# confirm = 3  # consecutive polls for missing data, hourly windows for low yield
+# recover = 2
+# start_margin_minutes = 30  # inside the calculated sunrise and sunset
+# production_start = "08:00" # optional local-time override, set both times
+# production_end = "18:00"
+# missing_trackers = [{ inverter = "Roof east", tracker = 1 }]
+#
+# [alerts.smtp]
+# host = "smtp.example.net"
+# port = 465
+# starttls = false  # Use true with port 587 for mandatory STARTTLS
+# sender = "smalog@example.net"
+# recipients = ["operator@example.net"]
+# username = "smalog@example.net"
+# password = "${SMALOG_SMTP_PASSWORD}"
+#
+# Only needed when underproduction = true. Uses Open-Meteo's ECMWF IFS Single Runs API.
+# [alerts.forecast]
+# minimum_wh = 250.0
+# alarm_ratio = 0.50
+# recovery_ratio = 0.80
+# endpoint = "https://single-runs-api.open-meteo.com/v1/forecast"
+# api_key = "${SMALOG_WEATHER_API_KEY}"
+#
+# Add one row per AC or DC target. When tracker is omitted the AC limit is required.
+# [[alerts.forecast.targets]]
+# inverter = "Roof east"
+# ac_limit_w = 5000.0
+# arrays = [{ capacity_wp = 5500.0, tilt = 35.0, azimuth = -90.0, efficiency = 0.85 }]
+#
+# [[alerts.forecast.targets]]
+# inverter = "Roof east"
+# tracker = 1
+# arrays = [{ capacity_wp = 2750.0, tilt = 35.0, azimuth = -90.0, efficiency = 0.90 }]

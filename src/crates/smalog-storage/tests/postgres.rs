@@ -34,7 +34,7 @@ async fn isolated_pool(url: &str) -> (PgPool, PgPool, String) {
         std::process::id(),
         SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    sqlx::raw_sql(&format!("CREATE SCHEMA {schema_name}"))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema_name}")))
         .execute(&admin)
         .await
         .expect("create isolated schema");
@@ -46,7 +46,9 @@ async fn isolated_pool(url: &str) -> (PgPool, PgPool, String) {
         .after_connect(move |connection, _| {
             let statement = format!("SET search_path TO {search_path}");
             Box::pin(async move {
-                sqlx::Executor::execute(&mut *connection, statement.as_str()).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut *connection)
+                    .await?;
                 Ok(())
             })
         })
@@ -58,10 +60,12 @@ async fn isolated_pool(url: &str) -> (PgPool, PgPool, String) {
 
 async fn cleanup(admin: PgPool, pool: PgPool, schema_name: String) {
     pool.close().await;
-    sqlx::raw_sql(&format!("DROP SCHEMA {schema_name} CASCADE"))
-        .execute(&admin)
-        .await
-        .expect("drop isolated schema");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {schema_name} CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .expect("drop isolated schema");
     admin.close().await;
 }
 
@@ -812,7 +816,9 @@ async fn postgres_schema_v1_contract() {
         .after_connect(move |connection, _| {
             let statement = format!("SET search_path TO {latin_search_path}");
             Box::pin(async move {
-                sqlx::Executor::execute(&mut *connection, statement.as_str()).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut *connection)
+                    .await?;
                 sqlx::Executor::execute(&mut *connection, "SET client_encoding = 'LATIN1'").await?;
                 Ok(())
             })
@@ -1385,7 +1391,7 @@ async fn postgres_latest_reads_use_one_bounded_index_lookup_per_inverter() {
              {filter}
              ORDER BY m.measured_at,i.serial_number,m.measurement_id,p.tracker_number"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(serial) = serial {
             query = query.bind(serial);
         }

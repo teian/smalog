@@ -76,9 +76,9 @@ pub(crate) async fn inspect_source_text(
             .map(|column| format!("\"{column}\""))
             .collect::<Vec<_>>()
             .join(", ");
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT rowid, {selected_columns} FROM \"{source_table}\" ORDER BY rowid"
-        ))
+        )))
         .fetch_all(&mut *connection)
         .await
         .map_err(|error| {

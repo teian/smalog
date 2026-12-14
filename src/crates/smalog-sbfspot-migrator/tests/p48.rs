@@ -289,8 +289,8 @@ async fn gated_postgres_utf8_matches_sqlite_text_and_report() {
     let mut admin = PgConnection::connect_with(&PgConnectOptions::from_str(&url).unwrap())
         .await
         .unwrap();
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let postgres_report = migrate(&options(
@@ -307,12 +307,12 @@ async fn gated_postgres_utf8_matches_sqlite_text_and_report() {
         .await
         .unwrap();
     assert_eq!(server_encoding, "UTF8");
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT i.device_name, i.model, i.firmware_version, e.event_type,
                 e.category, e.tag, e.old_value, e.new_value
          FROM {schema}.inverters i
          JOIN {schema}.inverter_events e USING (inverter_id)"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -329,8 +329,8 @@ async fn gated_postgres_utf8_matches_sqlite_text_and_report() {
     assert_eq!(postgres_text, sqlite_text);
     assert_canonical_text(&postgres_text);
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

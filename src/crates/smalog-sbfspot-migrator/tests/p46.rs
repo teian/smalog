@@ -595,8 +595,8 @@ async fn gated_postgres_matches_sqlite_archive_statistics_and_resume_results() {
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target = postgres_url_with_schema(&url, &schema);
@@ -641,27 +641,28 @@ async fn gated_postgres_matches_sqlite_archive_statistics_and_resume_results() {
         sqlite_report.daily_statistics
     );
 
-    let postgres_rows: Vec<DailyRow> = sqlx::query_as(&format!(
+    let postgres_rows: Vec<DailyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT i.serial_number, CAST(y.yield_date AS TEXT), y.total_energy_wh,
                     y.daily_energy_wh, y.is_complete
              FROM {schema}.inverter_daily_yields y
              JOIN {schema}.inverters i USING (inverter_id)
              ORDER BY i.serial_number, y.yield_date"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
     let sqlite_rows = sqlite_daily_rows(&sqlite_target).await;
     assert_eq!(postgres_rows, sqlite_rows);
 
-    let statistics: Vec<(i32, i32, i32, i32, i32, i32, i16)> = sqlx::query_as(&format!(
-        "SELECT peak_ac_power_w, peak_dc_power_w, mean_ac_power_w, mean_dc_power_w,
+    let statistics: Vec<(i32, i32, i32, i32, i32, i32, i16)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT peak_ac_power_w, peak_dc_power_w, mean_ac_power_w, mean_dc_power_w,
                     measurement_count, expected_measurement_count, is_complete
              FROM {schema}.inverter_daily_statistics ORDER BY statistics_date"
-    ))
-    .fetch_all(&mut admin)
-    .await
-    .unwrap();
+        )))
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
     assert_eq!(
         statistics,
         [
@@ -670,8 +671,8 @@ async fn gated_postgres_matches_sqlite_archive_statistics_and_resume_results() {
         ]
     );
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

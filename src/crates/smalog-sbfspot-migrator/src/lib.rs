@@ -328,10 +328,12 @@ async fn inspect_source(path: &Path, timezone: Tz) -> Result<SourceInspection> {
         )
         .await?;
         let (min_timestamp, max_timestamp) = if let Some(column) = timestamp {
-            let row = sqlx::query(&format!("SELECT MIN({column}), MAX({column}) FROM {table}"))
-                .fetch_one(&mut connection)
-                .await
-                .map_err(|error| source_query_error(table, error))?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT MIN({column}), MAX({column}) FROM {table}"
+            )))
+            .fetch_one(&mut connection)
+            .await
+            .map_err(|error| source_query_error(table, error))?;
             (row.try_get(0).ok(), row.try_get(1).ok())
         } else {
             (None, None)
@@ -414,7 +416,7 @@ async fn inventory_legacy_schema(connection: &mut SqliteConnection) -> Result<()
                  schema-version-1 database"
             )));
         }
-        let columns = sqlx::query(&format!("PRAGMA table_info('{table}')"))
+        let columns = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info('{table}')")))
             .fetch_all(&mut *connection)
             .await
             .map_err(|error| source_query_error(table, error))?
@@ -459,10 +461,10 @@ async fn validate_schema_version(connection: &mut SqliteConnection) -> Result<()
 
 async fn validate_serials(connection: &mut SqliteConnection) -> Result<()> {
     for table in SERIAL_TABLES {
-        let invalid: i64 = sqlx::query_scalar(&format!(
+        let invalid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE typeof(Serial) <> 'integer' \
              OR Serial < 0 OR Serial > 4294967295"
-        ))
+        )))
         .fetch_one(&mut *connection)
         .await
         .map_err(|error| source_query_error(table, error))?;
@@ -481,10 +483,10 @@ async fn validate_timestamps(connection: &mut SqliteConnection, timezone: Tz) ->
         let Some(column) = timestamp else {
             continue;
         };
-        let invalid: i64 = sqlx::query_scalar(&format!(
+        let invalid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE {column} IS NOT NULL AND \
              (typeof({column}) <> 'integer' OR {column} < 0 OR {column} > {MAX_TIMESTAMP})"
-        ))
+        )))
         .fetch_one(&mut *connection)
         .await
         .map_err(|error| source_query_error(table, error))?;
@@ -804,10 +806,11 @@ async fn postgres_target_data_rows(
     let mut total = 0_u64;
     for table in TARGET_DATA_TABLES {
         if tables.contains(*table) {
-            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&mut *connection)
-                .await
-                .map_err(|error| target_query_error(table, error))?;
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&mut *connection)
+                    .await
+                    .map_err(|error| target_query_error(table, error))?;
             total = total.saturating_add(count as u64);
         }
     }
@@ -1066,7 +1069,7 @@ fn available_space_for(_path: &Path) -> Result<u64> {
 }
 
 async fn query_u64(connection: &mut SqliteConnection, query: &str, context: &str) -> Result<u64> {
-    let value: i64 = sqlx::query_scalar(query)
+    let value: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .fetch_one(connection)
         .await
         .map_err(|error| source_query_error(context, error))?;

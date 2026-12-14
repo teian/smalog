@@ -364,11 +364,11 @@ fn rejects_duplicate_bluetooth_addresses() {
 }
 
 #[test]
-fn diagnostics_retention_defaults_to_two_days() {
+fn diagnostics_retention_defaults_to_thirty_days_for_transmissions() {
     let cfg = Config::parse(MINIMAL).expect("valid");
-    assert_eq!(cfg.service.transmission_log_retention_hours, 48);
+    assert_eq!(cfg.service.transmission_log_retention_hours, 720);
     assert_eq!(cfg.service.application_log_retention_hours, 48);
-    assert_eq!(cfg.service.transmission_log_max_entries, 50_000);
+    assert_eq!(cfg.service.transmission_log_max_entries, 0);
     assert_eq!(cfg.service.application_log_max_entries, 50_000);
 }
 
@@ -391,8 +391,7 @@ fn rejects_out_of_range_diagnostics_settings() {
     for (key, value) in [
         ("transmission_log_retention_hours", "8761"),
         ("application_log_retention_hours", "100000"),
-        // Zero rows is not a second way to disable recording — retention is.
-        ("transmission_log_max_entries", "0"),
+        ("transmission_log_max_entries", "1000001"),
         ("application_log_max_entries", "1000001"),
     ] {
         let toml = format!("{MINIMAL}\n[service]\n{key} = {value}\n");

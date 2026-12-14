@@ -400,7 +400,7 @@ async fn process_categories(
             ))
         })?;
         loop {
-            let keys = sqlx::query_scalar::<_, i64>(&keyset_sql(source_table)?)
+            let keys = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(keyset_sql(source_table)?))
                 .bind(last_key)
                 .bind(i64::try_from(batch_size).map_err(|_| {
                     Error::Migration("migration batch size exceeds signed 64-bit range".into())
@@ -558,20 +558,21 @@ async fn process_spot_data_x(
     let mut after = SpotDataXKey::parse(&checkpoint.last_key)?;
     let mut rows_processed = checkpoint.rows_processed;
     loop {
-        let keys = sqlx::query_as::<_, (i64, i64, i64)>(&keyset_sql(source_table)?)
-            .bind(after.measured_at)
-            .bind(after.serial)
-            .bind(after.lri_key)
-            .bind(i64::try_from(batch_size).map_err(|_| {
-                Error::Migration("migration batch size exceeds signed 64-bit range".into())
-            })?)
-            .fetch_all(&mut *source)
-            .await
-            .map_err(|error| {
-                Error::Migration(format!(
-                    "cannot read bounded composite-key batch from {source_table}: {error}"
-                ))
-            })?;
+        let keys =
+            sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(keyset_sql(source_table)?))
+                .bind(after.measured_at)
+                .bind(after.serial)
+                .bind(after.lri_key)
+                .bind(i64::try_from(batch_size).map_err(|_| {
+                    Error::Migration("migration batch size exceeds signed 64-bit range".into())
+                })?)
+                .fetch_all(&mut *source)
+                .await
+                .map_err(|error| {
+                    Error::Migration(format!(
+                        "cannot read bounded composite-key batch from {source_table}: {error}"
+                    ))
+                })?;
         if keys.is_empty() {
             target
                 .complete_checkpoint(run_id, "spot_data_x", source_table)
@@ -1704,7 +1705,7 @@ async fn unknown_status_report(source: &mut SqliteConnection) -> Result<Vec<Unkn
     let mut report = Vec::new();
     for source_table in ["Inverters", "SpotData"] {
         for source_column in ["GridRelay", "Status"] {
-            let rows = sqlx::query(&format!(
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT MIN(rowid) AS first_source_key,
                         MAX(rowid) AS last_source_key,
                         COUNT(*) AS value_count,
@@ -1713,7 +1714,7 @@ async fn unknown_status_report(source: &mut SqliteConnection) -> Result<Vec<Unkn
                  WHERE {source_column} IS NOT NULL
                  GROUP BY {source_column}
                  ORDER BY first_source_key"
-            ))
+            )))
             .fetch_all(&mut *source)
             .await
             .map_err(|error| {
@@ -1802,7 +1803,7 @@ enum WritableTarget {
 
 #[allow(clippy::too_many_arguments)]
 fn bind_spot<'q, DB: sqlx::Database>(
-    query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>,
+    query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>,
     inverter_id: i64,
     measured_at: i64,
     power: [Option<i32>; 3],
@@ -1817,7 +1818,7 @@ fn bind_spot<'q, DB: sqlx::Database>(
     grid_relay_status_code: Option<i32>,
     temperature_millicelsius: Option<i32>,
     bluetooth_signal_permille: Option<i32>,
-) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
 where
     i64: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     Option<i32>: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
@@ -1847,12 +1848,12 @@ where
 }
 
 fn bind_statistics<'q, DB, D>(
-    query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>,
+    query: sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>,
     inverter_id: i64,
     date: D,
     now: i64,
     rebuilt: &DailyStatisticsRebuild,
-) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments>
 where
     DB: sqlx::Database,
     i64: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
@@ -2190,7 +2191,7 @@ impl WritableTarget {
         );
         match self {
             Self::Sqlite(connection) => {
-                sqlx::query(&query)
+                sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(measurement_id)
                     .bind(i16::from(tracker_number))
                     .bind(value)
@@ -2198,7 +2199,7 @@ impl WritableTarget {
                     .await?;
             }
             Self::Postgres(connection) => {
-                sqlx::query(&query)
+                sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(measurement_id)
                     .bind(i16::from(tracker_number))
                     .bind(value)
@@ -2234,14 +2235,14 @@ impl WritableTarget {
         );
         match self {
             Self::Sqlite(connection) => {
-                sqlx::query(&query)
+                sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(measurement_id)
                     .bind(value)
                     .execute(connection)
                     .await?;
             }
             Self::Postgres(connection) => {
-                sqlx::query(&query)
+                sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                     .bind(measurement_id)
                     .bind(value)
                     .execute(connection)
@@ -2265,13 +2266,13 @@ impl WritableTarget {
         let query =
             format!("UPDATE inverter_measurements SET {column} = $1 WHERE measurement_id = $2");
         let rows = match self {
-            Self::Sqlite(connection) => sqlx::query(&query)
+            Self::Sqlite(connection) => sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .bind(value)
                 .bind(measurement_id)
                 .execute(connection)
                 .await?
                 .rows_affected(),
-            Self::Postgres(connection) => sqlx::query(&query)
+            Self::Postgres(connection) => sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
                 .bind(value)
                 .bind(measurement_id)
                 .execute(connection)
@@ -2890,7 +2891,7 @@ impl WritableTarget {
         self.execute_plain("ROLLBACK").await
     }
 
-    async fn execute_plain(&mut self, statement: &str) -> Result<()> {
+    async fn execute_plain(&mut self, statement: &'static str) -> Result<()> {
         match self {
             Self::Sqlite(connection) => {
                 sqlx::query(statement).execute(connection).await?;

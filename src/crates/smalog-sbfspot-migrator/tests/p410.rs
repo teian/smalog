@@ -254,7 +254,7 @@ async fn sqlite_payload_count(path: &Path, category: &str) -> i64 {
     let mut target = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path))
         .await
         .unwrap();
-    let count = sqlx::query_scalar(&payload_count_query(category, None))
+    let count = sqlx::query_scalar(sqlx::AssertSqlSafe(payload_count_query(category, None)))
         .fetch_one(&mut target)
         .await
         .unwrap();
@@ -453,8 +453,8 @@ async fn gated_postgres_interruption_resume_matrix_matches_sqlite_checksums() {
             std::process::id(),
             PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
-        admin
-            .execute(format!("CREATE SCHEMA {schema}").as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&mut admin)
             .await
             .unwrap();
         let target = postgres_url_with_schema(&url, &schema);
@@ -469,10 +469,10 @@ async fn gated_postgres_interruption_resume_matrix_matches_sqlite_checksums() {
         assert!(error.to_string().contains("injected P4.10"), "{error:#}");
         assert_eq!(hook.matching_calls, 1);
 
-        let checkpoint: Option<(i64, String)> = sqlx::query_as(&format!(
+        let checkpoint: Option<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT rows_processed, status FROM {schema}.migration_checkpoints
              WHERE category = $1"
-        ))
+        )))
         .bind(case.category)
         .fetch_optional(&mut admin)
         .await
@@ -482,11 +482,13 @@ async fn gated_postgres_interruption_resume_matrix_matches_sqlite_checksums() {
         } else {
             assert_eq!(checkpoint, Some((case.source_rows, "running".into())));
         }
-        let payload_count: i64 =
-            sqlx::query_scalar(&payload_count_query(case.category, Some(&schema)))
-                .fetch_one(&mut admin)
-                .await
-                .unwrap();
+        let payload_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(payload_count_query(
+            case.category,
+            Some(&schema),
+        )))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
         let expected_payload_rows = match (case.category, case.point) {
             (_, InterruptPoint::Before) => 0,
             ("spot_data_x", InterruptPoint::After) => 1,
@@ -505,8 +507,8 @@ async fn gated_postgres_interruption_resume_matrix_matches_sqlite_checksums() {
         assert_eq!(resumed.rows_processed, sqlite_report.rows_processed);
         assert_verification_matches(&resumed.verification, &sqlite_report.verification);
 
-        admin
-            .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&mut admin)
             .await
             .unwrap();
     }

@@ -151,6 +151,11 @@ describe("System view window status", () => {
     assert.equal(status.kind, "full");
   });
 
+  it("reports the configured window when the row cap is disabled", () => {
+    const status = windowStatus(window({ maxEntries: 0, retained: 1 }), NOW);
+    assert.equal(status.kind, "full");
+  });
+
   it("reports a window the row cap cut short", () => {
     const status = windowStatus(
       window({ retained: 50_000, oldestOccurredAt: NOW - 9 * HOUR_MS }),

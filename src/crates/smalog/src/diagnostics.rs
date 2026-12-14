@@ -34,6 +34,7 @@ const MAX_BATCH: usize = 500;
 
 /// How long the writer waits for more work before flushing what it has.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// Records that force a flush before [`FLUSH_INTERVAL`] elapses.
 const FLUSH_AT_RECORDS: usize = 200;
@@ -276,6 +277,9 @@ impl DiagnosticsWriter {
         // Enforce a lowered retention immediately instead of waiting for the
         // first record after a restart.
         let mut prune_pending = true;
+        let mut prune_timer =
+            tokio::time::interval_at(tokio::time::Instant::now() + PRUNE_INTERVAL, PRUNE_INTERVAL);
+        prune_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             // A stop that arrived while the last batch was being written is
             // still pending here, because the signal is level-triggered.
@@ -287,6 +291,7 @@ impl DiagnosticsWriter {
             if !prune_pending {
                 tokio::select! {
                     () = self.wait_for_work() => {}
+                    _ = prune_timer.tick() => prune_pending = true,
                     () = shutdown.wait() => {}
                 }
                 if shutdown.is_stopped() {
@@ -355,7 +360,11 @@ impl DiagnosticsWriter {
         };
         match self
             .db
-            .prune_transmissions(retention, self.transmissions.max_rows)
+            .prune_transmissions_at(
+                retention,
+                self.transmissions.max_rows,
+                chrono::Utc::now().timestamp_millis(),
+            )
             .await
         {
             Ok(more) => more,

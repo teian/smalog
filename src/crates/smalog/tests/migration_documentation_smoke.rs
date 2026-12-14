@@ -140,14 +140,14 @@ async fn documented_postgres_sequence_is_gated_and_source_read_only() {
     let mut admin = PgConnection::connect_with(&PgConnectOptions::from_str(&base_url).unwrap())
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut admin)
         .await
         .unwrap();
     let separator = if base_url.contains('?') { '&' } else { '?' };
     let target_url = format!("{base_url}{separator}options=-csearch_path%3D{schema}");
     smoke_target(&source, &target_url, None).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&mut admin)
         .await
         .unwrap();

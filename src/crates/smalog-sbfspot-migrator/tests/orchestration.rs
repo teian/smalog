@@ -87,7 +87,7 @@ async fn sqlite_scalar(path: &Path, query: &str) -> i64 {
         SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(path).read_only(true))
             .await
             .unwrap();
-    let value = sqlx::query_scalar(query)
+    let value = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .fetch_one(&mut connection)
         .await
         .unwrap();
@@ -365,8 +365,8 @@ async fn gated_postgres_checkpoint_and_payload_commit_atomically_and_resume() {
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target = postgres_url_with_schema(&url, &schema);
@@ -379,16 +379,16 @@ async fn gated_postgres_checkpoint_and_payload_commit_atomically_and_resume() {
     .await
     .unwrap_err();
 
-    let committed: i64 = sqlx::query_scalar(&format!(
+    let committed: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.migration_staged_rows"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
-    let checkpoint: i64 = sqlx::query_scalar(&format!(
+    let checkpoint: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT rows_processed FROM {schema}.migration_checkpoints
          WHERE category = 'config'"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -403,16 +403,16 @@ async fn gated_postgres_checkpoint_and_payload_commit_atomically_and_resume() {
     .await
     .unwrap();
     assert_eq!(report.rows_processed, 10_051);
-    let final_rows: i64 = sqlx::query_scalar(&format!(
+    let final_rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.migration_staged_rows"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(final_rows, 10_051);
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

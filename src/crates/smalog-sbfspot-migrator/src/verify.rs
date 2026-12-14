@@ -391,15 +391,16 @@ async fn verify_for_run_with_context(
     let mut samples = Vec::new();
 
     for &(category, source_table) in SOURCE_CATEGORIES {
-        let expected_count: i64 =
-            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM \"{source_table}\""))
-                .fetch_one(&mut source)
-                .await
-                .map_err(|error| {
-                    Error::Migration(format!(
-                        "cannot count source category {source_table} during verification: {error}"
-                    ))
-                })?;
+        let expected_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM \"{source_table}\""
+        )))
+        .fetch_one(&mut source)
+        .await
+        .map_err(|error| {
+            Error::Migration(format!(
+                "cannot count source category {source_table} during verification: {error}"
+            ))
+        })?;
         let actual_count = checkpoint_count(&mut actual, run_id, category).await?;
         push_count_check(
             &mut checks,
@@ -726,9 +727,15 @@ struct TableSummary {
 async fn table_count(target: &mut ReadTarget, table: &TableSpec) -> Result<u64> {
     let query = format!("SELECT COUNT(*) FROM {}", table.from);
     let count: i64 = match target {
-        ReadTarget::Sqlite(connection) => sqlx::query_scalar(&query).fetch_one(connection).await?,
+        ReadTarget::Sqlite(connection) => {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
+                .fetch_one(connection)
+                .await?
+        }
         ReadTarget::Postgres(connection) => {
-            sqlx::query_scalar(&query).fetch_one(connection).await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
+                .fetch_one(connection)
+                .await?
         }
     };
     u64::try_from(count).map_err(|_| {
@@ -776,7 +783,7 @@ async fn summarize_table(
     let mut sample_rows = vec![None; sample_positions.len()];
     match target {
         ReadTarget::Sqlite(connection) => {
-            let mut rows = sqlx::query(&query).fetch(&mut *connection);
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).fetch(&mut *connection);
             while let Some(row) = rows.try_next().await? {
                 let values = (0..table.columns.len())
                     .map(|index| {
@@ -795,7 +802,7 @@ async fn summarize_table(
             }
         }
         ReadTarget::Postgres(connection) => {
-            let mut rows = sqlx::query(&query).fetch(&mut *connection);
+            let mut rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str())).fetch(&mut *connection);
             while let Some(row) = rows.try_next().await? {
                 let values = (0..table.columns.len())
                     .map(|index| {

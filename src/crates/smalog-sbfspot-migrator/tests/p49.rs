@@ -372,7 +372,7 @@ fn postgres_url_with_schema(url: &str, schema: &str) -> String {
 }
 
 async fn postgres_snapshot(connection: &mut PgConnection, schema: &str) -> String {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT md5(COALESCE(string_agg(value, '|' ORDER BY value), '')) FROM (
              SELECT 'i:' || to_jsonb(t)::text AS value FROM {schema}.inverters t
              UNION ALL SELECT 'm:' || to_jsonb(t)::text
@@ -390,7 +390,7 @@ async fn postgres_snapshot(connection: &mut PgConnection, schema: &str) -> Strin
              UNION ALL SELECT 'k:' || to_jsonb(t)::text
                  FROM {schema}.migration_checkpoints t
          ) rows"
-    ))
+    )))
     .fetch_one(connection)
     .await
     .unwrap()
@@ -413,8 +413,8 @@ async fn gated_postgres_verification_passes_and_detects_checksum_corruption() {
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target = postgres_url_with_schema(&url, &schema);
@@ -434,10 +434,10 @@ async fn gated_postgres_verification_passes_and_detects_checksum_corruption() {
     assert_eq!(fs::read(&source).unwrap(), source_before);
     assert_eq!(postgres_snapshot(&mut admin, &schema).await, target_before);
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {schema}.site_consumption_measurements
          SET consumed_power_w = 301 WHERE measured_at = 1700000600"
-    ))
+    )))
     .execute(&mut admin)
     .await
     .unwrap();
@@ -456,8 +456,8 @@ async fn gated_postgres_verification_passes_and_detects_checksum_corruption() {
             && !sample.passed
     }));
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

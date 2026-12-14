@@ -144,7 +144,7 @@ Release binaries include the embedded web dashboard.
 
 #### Option C: build from source
 
-The service requires Rust `1.89` or newer. The CI and container builds use
+The service requires Rust `1.94` or newer. The CI and container builds use
 Rust `1.97`. On Debian or Ubuntu, install the native build tools and Rust:
 
 ```bash

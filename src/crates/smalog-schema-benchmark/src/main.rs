@@ -650,7 +650,9 @@ macro_rules! benchmark_under_prune_body {
                 let sql = sql.clone();
                 async move {
                     let started = Instant::now();
-                    let rows = sqlx::query(&sql).fetch_all(&pool).await;
+                    let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .fetch_all(&pool)
+                        .await;
                     (started.elapsed().as_secs_f64() * 1_000.0, rows)
                 }
             };
@@ -658,7 +660,7 @@ macro_rules! benchmark_under_prune_body {
             pruned?;
             let rows = rows?;
             let explain = format!("{} {sql}", $explain);
-            let plan = sqlx::query(&explain)
+            let plan = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()))
                 .fetch_all(pool)
                 .await?
                 .into_iter()
@@ -825,14 +827,16 @@ async fn benchmark_sqlite(
     let mut results = Vec::new();
     for (name, sql) in all_read_queries(f, interval, diagnostics_rows) {
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
-        let plan = sqlx::query(&explain)
+        let plan = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()))
             .fetch_all(pool)
             .await?
             .into_iter()
             .map(|row| row.get::<String, _>(3))
             .collect();
         let started = Instant::now();
-        let rows = sqlx::query(&sql).fetch_all(pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(pool)
+            .await?;
         results.push(ReadResult {
             name: name.into(),
             returned_rows: rows.len() as u64,
@@ -858,14 +862,16 @@ async fn benchmark_postgres(
     let mut results = Vec::new();
     for (name, sql) in all_read_queries(f, interval, diagnostics_rows) {
         let explain = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) {sql}");
-        let plan = sqlx::query(&explain)
+        let plan = sqlx::query(sqlx::AssertSqlSafe(explain.as_str()))
             .fetch_all(pool)
             .await?
             .into_iter()
             .map(|row| row.get::<String, _>(0))
             .collect();
         let started = Instant::now();
-        let rows = sqlx::query(&sql).fetch_all(pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .fetch_all(pool)
+            .await?;
         results.push(ReadResult {
             name: name.into(),
             returned_rows: rows.len() as u64,

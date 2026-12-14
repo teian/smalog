@@ -130,13 +130,14 @@ version when enabled:
 | `inverter_daily_statistics` | PK `(inverter_id, statistics_date)`; index `(statistics_date, inverter_id)` | Rebuildable cache of peak/mean AC/DC power, actual/expected sample counts, coverage timestamps, completeness, calculation time, and source watermark. Normal production/yield results never depend on it. Enabled by `database.daily_statistics = true` or migration `--daily-statistics`. |
 | `pvoutput_exports` | PK `(inverter_id, measured_at)` | Optional imported export state (`exported_at`, `attempts`, `last_error`). Created only by migration with `--pvoutput-state legacy-flag`. smalog provides no PVOutput uploader or writable compatibility adapter. |
 | `poll_transmissions` | PK `transmission_id` (autoincrement/identity); indexes `(occurred_at)`, `(outcome, transmission_id DESC)`, `(target, transmission_id DESC)` | One row per inverter exchange: occurred-at (epoch **milliseconds**), collector target, transport, protocol, request kind, SMA command, LRI window, duration, total frames, outcome (`ok`/`empty`/`unsupported`/`failed`), error, detail. Metadata only — never frame payloads. |
+| `poll_transmission_payloads` | PK `payload_id` | zlib-compressed blocks of transmission details. Each new transmission points to its entry in a block. |
 | `poll_transmission_devices` | PK `(transmission_id, serial_number)` with `ON DELETE CASCADE`; index `(serial_number, transmission_id DESC)` | One row per serial an exchange addressed or that answered it, with its frame count. |
 
 The canonical schema additionally carries:
 
 | Table | Key/index | Behavior |
 |---|---|---|
-| `inverter_query_support` | PK `(serial_number, query)` | One row per query an inverter answered "LRI not available" to, with the model it reported and the epoch second of the most recent refusal. The collector skips those queries until the entry ages out of its recheck window (30 days), so a firmware update that adds a value is still noticed. Deleting rows makes the next cycle ask again. |
+| `inverter_query_support` | PK `(serial_number, query)` | Remembered refusals for optional queries, with the inverter model and refusal time. At startup smalog loads entries from the last 30 days. Core production and archive queries are sent when scheduled regardless of older rows. |
 
 Dropping the daily-statistics component cannot remove authoritative
 measurements or daily yields. The PVOutput option performs a one-time import;
@@ -144,32 +145,18 @@ it is not a runtime bridge for `SBFspotUploadDaemon`.
 
 ### The transmission ring
 
-The two diagnostics tables are created together, keyed by
-`diagnostics_version` in `schema_metadata`, the first time the service starts
-with `service.transmission_log_retention_hours` above `0`. Enabling them does
-**not** change `SCHEMA_VERSION`: they are additive, and a database whose owner
-never enables them is byte-for-byte what it was.
+The diagnostics tables are created when the service starts with
+`service.transmission_log_retention_hours` above `0`. The canonical database
+schema version stays the same. Existing transmission rows remain readable.
+New rows keep the filter keys in SQL and reference the compressed details.
 
-The service's own log is deliberately **not** stored. It lives in a
-process-memory ring owned by the application, because a log line is cheap to
-emit and expensive to store, and persisting one would put a database write
-behind every `tracing` call. See [operations](operations.md#logging).
+The service prunes after each batch and periodically while idle. The default
+age limit is 720 hours (30 days). A positive
+`service.transmission_log_max_entries` also removes the oldest entries when
+the row cap is exceeded. Pruning deletes rows in bounded chunks and releases a
+compressed block when its last referenced row expires.
 
-They behave as a ring, pruned by the service after each batch it writes:
-
-- rows older than `service.*_retention_hours` (48 h by default) are deleted,
-  with the age measured against the newest stored row rather than a fresh
-  clock reading, so a host whose clock has not been set yet does not delete
-  its own history;
-- rows beyond `service.*_max_entries` are deleted oldest-first, even inside
-  the window;
-- both deletes run in bounded chunks, so a large backlog cannot hold one long
-  write lock.
-
-Setting the retention to `0` stops recording but **never** drops rows or
-tables: deleting stored history stays an explicit action. At the default cap
-the tables cost about 20 MB on SQLite and 48 MB on PostgreSQL, indexes
-included.
+Setting retention to `0` stops recording and preserves stored rows.
 
 Reads are keyset-paged, never offset-paged:
 

@@ -20,7 +20,12 @@
 //! offset-paged, so the cost of a page does not grow with how far back it is,
 //! and every supported filter is served by an index.
 
+use std::collections::HashMap;
+use std::io::BufReader;
 use std::time::Duration;
+
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use serde::{Deserialize, Serialize};
 
 use sqlx::{QueryBuilder, Row};
 
@@ -92,6 +97,48 @@ pub struct TransmissionRow {
     pub devices: Vec<TransmissionDeviceRow>,
 }
 
+// Keep filter keys in SQL and compress the repeated protocol data together.
+// Bound each block so reading a single row does not require decoding a large batch.
+const PAYLOAD_ROWS: usize = 64;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct TransmissionPayload {
+    transport: String,
+    protocol: String,
+    request_kind: String,
+    command: Option<i64>,
+    first_lri: Option<i64>,
+    last_lri: Option<i64>,
+    error: Option<String>,
+    detail: Option<String>,
+}
+
+impl TransmissionPayload {
+    fn from_row(row: &TransmissionRow) -> Self {
+        Self {
+            transport: row.transport.clone(),
+            protocol: row.protocol.clone(),
+            request_kind: row.request_kind.clone(),
+            command: row.command,
+            first_lri: row.first_lri,
+            last_lri: row.last_lri,
+            error: row.error.clone(),
+            detail: row.detail.clone(),
+        }
+    }
+
+    fn restore(&self, row: &mut TransmissionRow) {
+        row.transport.clone_from(&self.transport);
+        row.protocol.clone_from(&self.protocol);
+        row.request_kind.clone_from(&self.request_kind);
+        row.command = self.command;
+        row.first_lri = self.first_lri;
+        row.last_lri = self.last_lri;
+        row.error.clone_from(&self.error);
+        row.detail.clone_from(&self.detail);
+    }
+}
+
 /// A persisted transmission, identified by its cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredTransmission {
@@ -160,44 +207,49 @@ impl Db {
         }
         dispatch!(self, |pool| {
             let mut tx = pool.begin().await?;
-            for row in rows {
-                let sequence: i64 = sqlx::query_scalar(
-                    "INSERT INTO poll_transmissions
-                     (occurred_at,target,transport,protocol,request_kind,command,
-                      first_lri,last_lri,duration_ms,total_frames,outcome,error,detail)
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-                     RETURNING transmission_id",
+            for block in rows.chunks(PAYLOAD_ROWS) {
+                let payloads: Vec<_> = block.iter().map(TransmissionPayload::from_row).collect();
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+                serde_json::to_writer(&mut encoder, &payloads).map_err(std::io::Error::other)?;
+                let payload_id: i64 = sqlx::query_scalar(
+                    "INSERT INTO poll_transmission_payloads (data) VALUES ($1) RETURNING payload_id",
                 )
-                .bind(row.occurred_at_ms)
-                .bind(&row.target)
-                .bind(&row.transport)
-                .bind(&row.protocol)
-                .bind(&row.request_kind)
-                .bind(row.command)
-                .bind(row.first_lri)
-                .bind(row.last_lri)
-                .bind(row.duration_ms)
-                .bind(row.total_frames)
-                .bind(&row.outcome)
-                .bind(row.error.as_deref())
-                .bind(row.detail.as_deref())
+                .bind(encoder.finish()?)
                 .fetch_one(&mut *tx)
                 .await?;
-                for device in &row.devices {
-                    sqlx::query(
-                        "INSERT INTO poll_transmission_devices
+                for (offset, row) in block.iter().enumerate() {
+                    let sequence: i64 = sqlx::query_scalar(
+                        "INSERT INTO poll_transmissions
+                         (occurred_at,target,transport,protocol,request_kind,
+                          duration_ms,total_frames,outcome,payload_id,payload_offset)
+                         VALUES ($1,$2,'','','',$3,$4,$5,$6,$7)
+                         RETURNING transmission_id",
+                    )
+                    .bind(row.occurred_at_ms)
+                    .bind(&row.target)
+                    .bind(row.duration_ms)
+                    .bind(row.total_frames)
+                    .bind(&row.outcome)
+                    .bind(payload_id)
+                    .bind(offset as i64)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    for device in &row.devices {
+                        sqlx::query(
+                            "INSERT INTO poll_transmission_devices
                          (transmission_id,serial_number,frame_count,addressed)
                          VALUES ($1,$2,$3,$4)
                          ON CONFLICT (transmission_id,serial_number) DO UPDATE SET
                            frame_count=EXCLUDED.frame_count,
                            addressed=EXCLUDED.addressed",
-                    )
-                    .bind(sequence)
-                    .bind(i64::from(device.serial_number))
-                    .bind(i64::from(device.frame_count))
-                    .bind(i16::from(device.addressed))
-                    .execute(&mut *tx)
-                    .await?;
+                        )
+                        .bind(sequence)
+                        .bind(i64::from(device.serial_number))
+                        .bind(i64::from(device.frame_count))
+                        .bind(i16::from(device.addressed))
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                 }
             }
             tx.commit().await?;
@@ -215,8 +267,9 @@ impl Db {
             let mut builder = QueryBuilder::new(
                 "SELECT t.transmission_id,t.occurred_at,t.target,t.transport,t.protocol,
                         t.request_kind,t.command,t.first_lri,t.last_lri,t.duration_ms,
-                        t.total_frames,t.outcome,t.error,t.detail
-                 FROM poll_transmissions AS t",
+                        t.total_frames,t.outcome,t.error,t.detail,t.payload_id,t.payload_offset,p.data
+                 FROM poll_transmissions AS t
+                 LEFT JOIN poll_transmission_payloads AS p ON p.payload_id = t.payload_id",
             );
             // Driving the join from the serial index keeps a single-inverter
             // filter an index seek instead of a backwards scan of the ring.
@@ -248,9 +301,10 @@ impl Db {
             builder.push_bind(limit);
 
             let rows = builder.build().fetch_all(pool).await?;
-            let mut entries: Vec<StoredTransmission> = rows
-                .iter()
-                .map(|row| StoredTransmission {
+            let mut blocks = HashMap::<i64, Vec<TransmissionPayload>>::new();
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let mut entry = StoredTransmission {
                     sequence: row.get::<i64, _>("transmission_id"),
                     row: TransmissionRow {
                         occurred_at_ms: row.get("occurred_at"),
@@ -268,8 +322,29 @@ impl Db {
                         detail: row.get("detail"),
                         devices: Vec::new(),
                     },
-                })
-                .collect();
+                };
+                if let Some(payload_id) = row.get::<Option<i64>, _>("payload_id") {
+                    let block = match blocks.entry(payload_id) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let data: &[u8] = row.try_get("data")?;
+                            let payloads =
+                                serde_json::from_reader(BufReader::new(ZlibDecoder::new(data)))
+                                    .map_err(std::io::Error::other)?;
+                            entry.insert(payloads)
+                        }
+                    };
+                    let offset: i64 = row.try_get("payload_offset")?;
+                    let payload = block.get(offset as usize).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid transmission payload offset",
+                        )
+                    })?;
+                    payload.restore(&mut entry.row);
+                }
+                entries.push(entry);
+            }
 
             if !entries.is_empty() {
                 let mut devices = QueryBuilder::new(
@@ -303,69 +378,90 @@ impl Db {
     /// Returns `true` when more remains to prune, so the caller can continue
     /// on its next batch instead of holding one long write lock.
     pub async fn prune_transmissions(&self, retention: Duration, max_rows: i64) -> Result<bool> {
-        self.prune_ring("poll_transmissions", "transmission_id", retention, max_rows)
+        self.prune_transmissions_inner(retention, max_rows, None)
             .await
     }
 
-    /// Age and row-count pruning for one ring table.
-    ///
-    /// The age cutoff is measured against the newest stored row rather than a
-    /// fresh clock reading, so a backwards system-clock step cannot make the
-    /// whole table look expired — and the row cap bounds the table regardless
-    /// of what the clock does.
-    async fn prune_ring(
+    /// Prune against an explicit wall-clock time, including during idle periods.
+    /// A zero row cap keeps every row inside the configured retention window.
+    pub async fn prune_transmissions_at(
         &self,
-        table: &str,
-        key: &str,
         retention: Duration,
         max_rows: i64,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let cap = if max_rows == 0 { i64::MAX } else { max_rows };
+        self.prune_transmissions_inner(retention, cap, Some(now_ms))
+            .await
+    }
+
+    async fn prune_transmissions_inner(
+        &self,
+        retention: Duration,
+        max_rows: i64,
+        now_ms: Option<i64>,
     ) -> Result<bool> {
         let retention_ms = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         dispatch!(self, |pool| {
-            let newest: Option<i64> =
-                sqlx::query_scalar(&format!("SELECT MAX(occurred_at) FROM {table}"))
-                    .fetch_one(pool)
-                    .await?;
-            let Some(newest) = newest else {
-                return Result::<bool>::Ok(false);
-            };
-
-            let mut more = false;
-            let cutoff = newest.saturating_sub(retention_ms);
-            let aged = sqlx::query(&format!(
-                "DELETE FROM {table} WHERE {key} IN (
-                     SELECT {key} FROM {table} WHERE occurred_at < $1
-                     ORDER BY {key} LIMIT $2
-                 )"
-            ))
-            .bind(cutoff)
+            let mut tx = pool.begin().await?;
+            let mut removed: Vec<Option<i64>> = sqlx::query_scalar(
+                "DELETE FROM poll_transmissions WHERE transmission_id IN (
+                     SELECT transmission_id FROM poll_transmissions
+                     WHERE occurred_at < COALESCE($1, (SELECT MAX(occurred_at) FROM poll_transmissions)) - $2
+                     ORDER BY occurred_at LIMIT $3
+                 ) RETURNING payload_id",
+            )
+            .bind(now_ms)
+            .bind(retention_ms)
             .bind(PRUNE_CHUNK)
-            .execute(pool)
+            .fetch_all(&mut *tx)
             .await?;
-            more |= i64::try_from(aged.rows_affected()).unwrap_or(i64::MAX) >= PRUNE_CHUNK;
+            let mut more = removed.len() >= PRUNE_CHUNK as usize;
 
-            // `LIMIT 1 OFFSET cap` is the portable way to find the row cap's
-            // watermark: SQLite needs a LIMIT before OFFSET, PostgreSQL does
-            // not accept SQLite's `LIMIT -1`.
-            let watermark: Option<i64> = sqlx::query_scalar(&format!(
-                "SELECT {key} FROM {table} ORDER BY {key} DESC LIMIT 1 OFFSET $1"
-            ))
-            .bind(max_rows.max(0))
-            .fetch_optional(pool)
-            .await?;
+            let watermark: Option<i64> = if max_rows == i64::MAX {
+                None
+            } else {
+                sqlx::query_scalar(
+                    "SELECT transmission_id FROM poll_transmissions
+                     ORDER BY transmission_id DESC LIMIT 1 OFFSET $1",
+                )
+                .bind(max_rows.max(0))
+                .fetch_optional(&mut *tx)
+                .await?
+            };
             if let Some(watermark) = watermark {
-                let capped = sqlx::query(&format!(
-                    "DELETE FROM {table} WHERE {key} IN (
-                         SELECT {key} FROM {table} WHERE {key} <= $1
-                         ORDER BY {key} LIMIT $2
-                     )"
-                ))
+                let capped: Vec<Option<i64>> = sqlx::query_scalar(
+                    "DELETE FROM poll_transmissions WHERE transmission_id IN (
+                         SELECT transmission_id FROM poll_transmissions WHERE transmission_id <= $1
+                         ORDER BY transmission_id LIMIT $2
+                     ) RETURNING payload_id",
+                )
                 .bind(watermark)
                 .bind(PRUNE_CHUNK)
-                .execute(pool)
+                .fetch_all(&mut *tx)
                 .await?;
-                more |= i64::try_from(capped.rows_affected()).unwrap_or(i64::MAX) >= PRUNE_CHUNK;
+                more |= capped.len() >= PRUNE_CHUNK as usize;
+                removed.extend(capped);
             }
+            let mut payload_ids: Vec<i64> = removed.into_iter().flatten().collect();
+            payload_ids.sort_unstable();
+            payload_ids.dedup();
+            // A partially pruned block still serves the remaining rows.
+            for ids in payload_ids.chunks(500) {
+                let mut cleanup = QueryBuilder::new(
+                    "DELETE FROM poll_transmission_payloads AS p WHERE p.payload_id IN (",
+                );
+                let mut values = cleanup.separated(",");
+                for id in ids {
+                    values.push_bind(*id);
+                }
+                cleanup.push(
+                    ") AND NOT EXISTS (SELECT 1 FROM poll_transmissions AS t
+                                       WHERE t.payload_id = p.payload_id)",
+                );
+                cleanup.build().execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
             Result::<bool>::Ok(more)
         })
     }
@@ -379,13 +475,15 @@ impl Db {
 
     async fn ring_stats(&self, table: &str) -> Result<RingStats> {
         dispatch!(self, |pool| {
-            let retained: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(pool)
-                .await?;
-            let oldest: Option<i64> =
-                sqlx::query_scalar(&format!("SELECT MIN(occurred_at) FROM {table}"))
+            let retained: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                     .fetch_one(pool)
                     .await?;
+            let oldest: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT MIN(occurred_at) FROM {table}"
+            )))
+            .fetch_one(pool)
+            .await?;
             Result::<RingStats>::Ok(RingStats {
                 retained,
                 oldest_occurred_at_ms: oldest,

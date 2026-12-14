@@ -427,10 +427,12 @@ async fn gated_postgres_matches_sqlite_event_consumption_and_pvoutput_rows() {
         sequence
     );
     let schema = format!("smalog_migrate_p47_{}_{}", std::process::id(), sequence);
-    admin
-        .execute(format!("CREATE SCHEMA {default_schema}; CREATE SCHEMA {schema}").as_str())
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {default_schema}; CREATE SCHEMA {schema}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
 
     migrate_with_hook(
         &options(
@@ -463,15 +465,16 @@ async fn gated_postgres_matches_sqlite_event_consumption_and_pvoutput_rows() {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("P4.7 interruption"));
-    let events_before_resume: i64 =
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {schema}.inverter_events"))
-            .fetch_one(&mut admin)
-            .await
-            .unwrap();
+    let events_before_resume: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {schema}.inverter_events"
+    )))
+    .fetch_one(&mut admin)
+    .await
+    .unwrap();
     assert_eq!(events_before_resume, 2);
-    let consumption_before_resume: i64 = sqlx::query_scalar(&format!(
+    let consumption_before_resume: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.site_consumption_measurements"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -495,29 +498,29 @@ async fn gated_postgres_matches_sqlite_event_consumption_and_pvoutput_rows() {
     );
 
     let sqlite = sqlite_rows(&sqlite_target).await;
-    let postgres_events: Vec<EventRow> = sqlx::query_as(&format!(
+    let postgres_events: Vec<EventRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT i.serial_number, e.device_event_id, e.occurred_at, e.event_code,
                 e.event_type, e.category, e.event_group, e.tag, e.old_value,
                 e.new_value, e.user_group
          FROM {schema}.inverter_events e
          JOIN {schema}.inverters i USING (inverter_id)
          ORDER BY e.device_event_id"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
-    let postgres_consumption: Vec<ConsumptionRow> = sqlx::query_as(&format!(
+    let postgres_consumption: Vec<ConsumptionRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT measured_at, consumed_energy_wh, consumed_power_w
          FROM {schema}.site_consumption_measurements ORDER BY measured_at"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
     assert_eq!(sqlite, (postgres_events, postgres_consumption));
-    let postgres_statuses: Vec<StatusRow> = sqlx::query_as(&format!(
+    let postgres_statuses: Vec<StatusRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT measured_at, device_status_code, grid_relay_status_code
          FROM {schema}.inverter_measurements ORDER BY measured_at"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
@@ -536,22 +539,22 @@ async fn gated_postgres_matches_sqlite_event_consumption_and_pvoutput_rows() {
     .await
     .unwrap();
     sqlite_db.close().await.unwrap();
-    let postgres_pvoutput: Vec<PvOutputRow> = sqlx::query_as(&format!(
+    let postgres_pvoutput: Vec<PvOutputRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT i.serial_number, p.measured_at, p.exported_at, p.attempts, p.last_error
          FROM {schema}.pvoutput_exports p
          JOIN {schema}.inverters i USING (inverter_id)
          ORDER BY p.measured_at"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
     assert_eq!(sqlite_pvoutput, postgres_pvoutput);
 
-    admin
-        .execute(
-            format!("DROP SCHEMA {schema} CASCADE; DROP SCHEMA {default_schema} CASCADE").as_str(),
-        )
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA {schema} CASCADE; DROP SCHEMA {default_schema} CASCADE"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
     admin.close().await.unwrap();
 }

@@ -75,7 +75,7 @@ export function DashboardNavigation({
         {navigation}
       </div>
       <aside className="hidden lg:block">
-        <div className="sticky top-6 rounded-lg border bg-card p-3 shadow-sm">
+        <div className="sticky top-6 rounded-lg border bg-card p-3 shadow-xs">
           <p className="mb-3 px-3 text-xs font-medium uppercase tracking-wider text-muted-foreground">
             {t("dataAreas")}
           </p>

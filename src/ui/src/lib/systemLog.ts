@@ -143,7 +143,11 @@ export function windowStatus(
   // simply has not been running for two days yet is not a cap problem, but
   // the view cannot tell those apart, so it reports the actual window either
   // way and only flags the case where the cap is provably the cause.
-  if (window.retained >= window.maxEntries && actualHours < window.retentionHours) {
+  if (
+    window.maxEntries > 0 &&
+    window.retained >= window.maxEntries &&
+    actualHours < window.retentionHours
+  ) {
     return {
       kind: "shortened",
       retentionHours: window.retentionHours,

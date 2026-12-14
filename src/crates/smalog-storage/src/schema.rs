@@ -24,10 +24,14 @@ const POSTGRES_PVOUTPUT: &str = include_str!("../migrations/optional/postgres_pv
 const SQLITE_DIAGNOSTICS: &str = include_str!("../migrations/optional/sqlite_diagnostics.sql");
 const POSTGRES_DIAGNOSTICS: &str = include_str!("../migrations/optional/postgres_diagnostics.sql");
 
+const TRANSMISSION_PAYLOAD_INDEX: &str = "CREATE INDEX IF NOT EXISTS poll_transmissions_payload_idx
+     ON poll_transmissions(payload_id) WHERE payload_id IS NOT NULL";
+
 /// Tables dropped when runtime diagnostics are disabled. Children first, so
 /// the drop order does not depend on cascade behaviour.
 const DROP_DIAGNOSTICS: &str = "DROP TABLE IF EXISTS poll_transmission_devices;
      DROP TABLE IF EXISTS poll_transmissions;
+     DROP TABLE IF EXISTS poll_transmission_payloads;
      DELETE FROM schema_metadata WHERE key = 'diagnostics_version';";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,7 +103,27 @@ pub async fn enable_sqlite_diagnostics(pool: &SqlitePool) -> Result<()> {
     if stored.is_some_and(|version| version != DIAGNOSTICS_VERSION) {
         sqlx::raw_sql(DROP_DIAGNOSTICS).execute(pool).await?;
     }
-    sqlx::raw_sql(SQLITE_DIAGNOSTICS).execute(pool).await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::raw_sql(SQLITE_DIAGNOSTICS).execute(&mut *tx).await?;
+    let has_payload: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('poll_transmissions')
+                       WHERE name = 'payload_id')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !has_payload {
+        sqlx::raw_sql(
+            "ALTER TABLE poll_transmissions ADD COLUMN payload_id INTEGER
+                 REFERENCES poll_transmission_payloads(payload_id);
+             ALTER TABLE poll_transmissions ADD COLUMN payload_offset INTEGER;",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(TRANSMISSION_PAYLOAD_INDEX)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     verify_sqlite_text_storage(pool).await?;
     Ok(())
 }
@@ -113,7 +137,21 @@ pub async fn enable_postgres_diagnostics(pool: &PgPool) -> Result<()> {
     if stored.is_some_and(|version| version != DIAGNOSTICS_VERSION) {
         sqlx::raw_sql(DROP_DIAGNOSTICS).execute(pool).await?;
     }
-    sqlx::raw_sql(POSTGRES_DIAGNOSTICS).execute(pool).await?;
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql(POSTGRES_DIAGNOSTICS)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE poll_transmissions ADD COLUMN IF NOT EXISTS payload_id BIGINT
+             REFERENCES poll_transmission_payloads(payload_id);
+         ALTER TABLE poll_transmissions ADD COLUMN IF NOT EXISTS payload_offset BIGINT;",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(TRANSMISSION_PAYLOAD_INDEX)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 

@@ -90,7 +90,11 @@ async fn enabling_creates_the_tables_and_disabling_drops_them() {
     let (_dir, db) = diagnostics_db().await;
     let pool = sqlite_pool(&db);
 
-    for table in ["poll_transmissions", "poll_transmission_devices"] {
+    for table in [
+        "poll_transmissions",
+        "poll_transmission_devices",
+        "poll_transmission_payloads",
+    ] {
         assert!(table_exists(pool, table).await, "{table} should exist");
     }
     assert!(
@@ -105,7 +109,11 @@ async fn enabling_creates_the_tables_and_disabling_drops_them() {
     assert_eq!(schema_version.as_deref(), Some(schema::SCHEMA_VERSION));
 
     schema::disable_sqlite_diagnostics(pool).await.unwrap();
-    for table in ["poll_transmissions", "poll_transmission_devices"] {
+    for table in [
+        "poll_transmissions",
+        "poll_transmission_devices",
+        "poll_transmission_payloads",
+    ] {
         assert!(
             !table_exists(pool, table).await,
             "{table} should be dropped"
@@ -468,4 +476,78 @@ async fn foreign_keys_are_enforced_on_the_service_connection() {
         .connect_with(options)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn compressed_blocks_keep_live_rows_and_release_expired_payloads() {
+    let (_dir, db) = diagnostics_db().await;
+    let pool = sqlite_pool(&db);
+    let cutoff = 720 * HOUR_MS;
+    let old = transmission(0, "bt", "failed");
+    let mut live = transmission(HOUR_MS, "bt", "failed");
+    live.error = Some("repeated Bluetooth failure ".repeat(100));
+    db.write_transmissions(&[old.clone(), live.clone()])
+        .await
+        .unwrap();
+    let stored_size: i64 =
+        sqlx::query_scalar("SELECT length(data) FROM poll_transmission_payloads")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(stored_size < live.error.as_ref().unwrap().len() as i64);
+
+    let retention = Duration::from_secs(720 * 3_600);
+    db.prune_transmissions_at(retention, 0, cutoff + 1)
+        .await
+        .unwrap();
+    let entries = db.read_transmissions(&newest_first(10)).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].row, live);
+
+    db.prune_transmissions_at(retention, 0, cutoff + HOUR_MS + 1)
+        .await
+        .unwrap();
+    assert!(db
+        .read_transmissions(&newest_first(10))
+        .await
+        .unwrap()
+        .is_empty());
+    let payloads: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM poll_transmission_payloads")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(payloads, 0);
+}
+
+#[tokio::test]
+async fn enabling_compression_preserves_legacy_rows_and_cursors() {
+    let (_dir, url) = temp_db_url();
+    let db = Db::connect(&url, Tz::UTC).await.unwrap();
+    let pool = sqlite_pool(&db);
+    sqlx::raw_sql(include_str!(
+        "../migrations/optional/sqlite_diagnostics.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO poll_transmissions
+         (transmission_id,occurred_at,target,transport,protocol,request_kind,
+          duration_ms,total_frames,outcome,error)
+         VALUES (42,1000,'bt','bluetooth','sma_data_2_plus','session.begin',5126,0,'failed','timeout')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    db.enable_diagnostics().await.unwrap();
+    db.enable_diagnostics().await.unwrap();
+    let new = transmission(2_000, "bt", "ok");
+    db.write_transmissions(&[new.clone()]).await.unwrap();
+    let entries = db.read_transmissions(&newest_first(10)).await.unwrap();
+    assert_eq!(entries[0].sequence, 43);
+    assert_eq!(entries[0].row, new);
+    assert_eq!(entries[1].sequence, 42);
+    assert_eq!(entries[1].row.duration_ms, 5126);
+    assert_eq!(entries[1].row.error.as_deref(), Some("timeout"));
 }

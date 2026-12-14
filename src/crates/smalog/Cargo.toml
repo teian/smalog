@@ -1,11 +1,11 @@
 [package]
 name = "smalog"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "SMA inverter logger with storage, MQTT and a web dashboard"
 license = "EUPL-1.2"
 repository = "https://github.com/teian/smalog"
-rust-version = "1.89"
+rust-version = "1.94"
 
 [features]
 # Embed the built web UI (src/ui/dist) into the binary and serve it.
@@ -19,27 +19,27 @@ smalog-observation = { path = "../smalog-observation" }
 smalog-sbfspot-migrator = { path = "../smalog-sbfspot-migrator" }
 smalog-storage = { path = "../smalog-storage" }
 smalog-tags = { path = "../smalog-tags" }
-axum = "0.8.1"
-chrono = "0.4.45"
+axum = "0.8.9"
+chrono = "0.4.46"
 chrono-tz = "0.10.4"
-clap = { version = "4.6.1", features = ["derive"] }
-rust-embed = { version = "8.5.0", features = ["mime-guess"], optional = true }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-tower-http = { version = "0.6.2", features = ["cors"] }
-thiserror = "2.0.18"
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net", "time", "signal", "fs", "io-util", "sync"] }
-toml = "1.1.2"
+clap = { version = "4.6.10", features = ["derive"] }
+rust-embed = { version = "8.14.0", features = ["mime-guess"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tower-http = { version = "0.7.1", features = ["cors"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "time", "signal", "fs", "io-util", "sync"] }
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
 
 [dev-dependencies]
-async-trait = "0.1"
-chrono = "0.4.45"
+async-trait = "0.1.92"
+chrono = "0.4.46"
 chrono-tz = "0.10.4"
-sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono", "migrate", "macros"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono", "migrate", "macros"] }
 tempfile = "3.27.0"
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
 
 # Debian packages for Raspberry Pi hosts (armhf, arm64). Built by the release
 # job from the binary `cross` already produced:

@@ -50,7 +50,7 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> bool {
 }
 
 async fn table_columns(pool: &SqlitePool, table: &str) -> Vec<String> {
-    sqlx::query(&format!("PRAGMA table_info({table})"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
         .fetch_all(pool)
         .await
         .unwrap()
@@ -794,7 +794,7 @@ async fn latest_measurements_use_one_bounded_lookup_per_configured_inverter() {
              {filter}
              ORDER BY m.measured_at,i.serial_number,m.measurement_id,p.tracker_number"
         );
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(serial) = serial {
             query = query.bind(serial);
         }

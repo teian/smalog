@@ -198,10 +198,33 @@ impl Collector {
         result
     }
 
+    /// Recheck production and archive data on every scheduled request. A
+    /// refusal can reflect the current inverter state or archive window.
+    fn should_cache_refusal(kind: TransmissionKind) -> bool {
+        !matches!(
+            kind,
+            TransmissionKind::Spot(
+                QueryKind::EnergyProduction
+                    | QueryKind::SpotAcTotalPower
+                    | QueryKind::SpotAcPower
+                    | QueryKind::SpotDcPower
+                    | QueryKind::SpotAcVoltage
+                    | QueryKind::SpotDcVoltage
+                    | QueryKind::SpotGridFrequency
+                    | QueryKind::OperationTime
+                    | QueryKind::DeviceStatus
+            ) | TransmissionKind::DayArchive
+                | TransmissionKind::MonthArchive
+                | TransmissionKind::EventArchive
+                | TransmissionKind::MonthOffsetProbe
+                | TransmissionKind::ETodayFallback
+        )
+    }
+
     /// True when every addressed device is known to lack `kind`, so asking
     /// again would only cost a round trip.
     fn every_device_refused(&self, kind: TransmissionKind, addressed: &[u32]) -> bool {
-        if self.support.is_none() || addressed.is_empty() {
+        if self.support.is_none() || addressed.is_empty() || !Self::should_cache_refusal(kind) {
             return false;
         }
         let query = kind.as_str();
@@ -217,6 +240,9 @@ impl Collector {
         let Some(store) = self.support.as_ref() else {
             return;
         };
+        if !Self::should_cache_refusal(kind) {
+            return;
+        }
         let query = kind.as_str();
         for serial in &reply.unsupported {
             let model = self
@@ -1251,6 +1277,7 @@ mod query_support_tests {
     /// requests that actually reached it.
     struct RefusingConnector {
         requests: Arc<AtomicUsize>,
+        queried: Arc<Mutex<Vec<(u32, u32)>>>,
     }
 
     #[async_trait]
@@ -1289,11 +1316,15 @@ mod query_support_tests {
 
         async fn request_all(
             &mut self,
-            _command: u32,
-            _first: u32,
+            command: u32,
+            first: u32,
             _last: u32,
             _events: bool,
         ) -> Result<RequestReply> {
+            self.queried
+                .lock()
+                .expect("query lock")
+                .push((command, first));
             self.requests.fetch_add(1, Ordering::SeqCst);
             let mut reply = RequestReply::default();
             reply.unsupported.insert(SERIAL);
@@ -1341,7 +1372,10 @@ mod query_support_tests {
         store: Arc<MemoryStore>,
     ) -> Collector {
         Collector::with_sink(
-            Box::new(RefusingConnector { requests }),
+            Box::new(RefusingConnector {
+                requests,
+                queried: Arc::default(),
+            }),
             Tz::UTC,
             PollOptions::default(),
             sink,
@@ -1364,7 +1398,7 @@ mod query_support_tests {
     }
 
     #[tokio::test]
-    async fn a_remembered_refusal_is_not_asked_again() {
+    async fn remembered_refusals_only_skip_optional_queries() {
         let requests = Arc::new(AtomicUsize::new(0));
         let store = Arc::new(MemoryStore::default());
 
@@ -1373,29 +1407,46 @@ mod query_support_tests {
             Arc::new(RecordingSink::default()),
             store.clone(),
         );
-        first.cycle(false, None).await.expect("first cycle");
+        first.cycle(true, None).await.expect("first cycle");
+        store.remember(SERIAL, "spot.ac_total_power", None);
+        store.remember(SERIAL, "archive.day", None);
         let asked_once = requests.load(Ordering::SeqCst);
         assert!(asked_once > 0, "the first cycle has to ask");
         let stored_writes = store.writes.load(Ordering::SeqCst);
         assert!(stored_writes > 0, "refusals have to be remembered");
 
-        // A second collector over the same store: every query it would send
-        // is already known to be refused.
+        // A second collector skips optional queries but keeps polling for
+        // production, even if an older version cached a refusal.
         let sink = Arc::new(RecordingSink::default());
-        let mut second = collector(requests.clone(), sink.clone(), store.clone());
-        second.cycle(false, None).await.expect("second cycle");
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        let mut second = Collector::with_sink(
+            Box::new(RefusingConnector {
+                requests: requests.clone(),
+                queried: queried.clone(),
+            }),
+            Tz::UTC,
+            PollOptions::default(),
+            sink.clone(),
+        )
+        .with_query_support(store.clone());
+        second.cycle(true, None).await.expect("second cycle");
 
-        assert_eq!(
-            requests.load(Ordering::SeqCst),
-            asked_once,
-            "no request may reach an inverter that already refused"
-        );
+        let queried = queried.lock().expect("query lock");
+        let power = QueryKind::SpotAcTotalPower.query();
+        let temperature = QueryKind::InverterTemperature.query();
+        assert!(queried.contains(&(power.command, power.first)));
+        assert!(queried
+            .iter()
+            .any(|&(command, _)| command == CMD_ARCHIVE_DAY));
+        assert!(!queried.contains(&(temperature.command, temperature.first)));
+        let asked_again = requests.load(Ordering::SeqCst) - asked_once;
+        assert!(asked_again > 0 && asked_again < asked_once);
         assert_eq!(
             store.writes.load(Ordering::SeqCst),
             stored_writes,
             "a skipped query has nothing new to store"
         );
-        let spot = sink.of_kind("spot.ac_total_power");
+        let spot = sink.of_kind("spot.inverter_temperature");
         let skipped = spot.first().expect("the skipped query is still recorded");
         assert_eq!(skipped.outcome, TransmissionOutcome::Unsupported);
         assert_eq!(skipped.duration_ms, 0, "a skipped query costs no time");
@@ -1407,6 +1458,7 @@ mod query_support_tests {
         let mut collector = Collector::new(
             Box::new(RefusingConnector {
                 requests: requests.clone(),
+                queried: Arc::default(),
             }),
             Tz::UTC,
             PollOptions::default(),

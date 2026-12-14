@@ -186,22 +186,23 @@ everything more severe) and `target` (a target prefix). Every filter is applied
 in SQL against an index, so a filter matching almost nothing costs no more than
 one matching everything.
 
-Both responses carry the same envelope:
+Both responses carry the same envelope. A transmission example follows.
 
 ```json
 { "entries": [ … ],
   "envelope": {
     "cursor": 48213,
-    "retentionHours": 48,
-    "maxEntries": 50000,
+    "retentionHours": 720,
+    "maxEntries": 0,
     "retained": 34512,
     "oldestOccurredAt": 1785103200000,
     "dropped": 0
   } }
 ```
 
-`oldestOccurredAt` next to `retentionHours` is what distinguishes a full
-48-hour window from one the entry cap cut short. `dropped` counts entries lost
+The dashboard uses `oldestOccurredAt`, `retentionHours` and `maxEntries` to
+show when an entry cap shortened the window. A transmission `maxEntries`
+value of `0` means the row cap is disabled. `dropped` counts entries lost
 to that cap, or — for transmissions — because the background writer fell
 behind; a gap in the data is then a drop, not a quiet inverter. A ring whose
 retention is `0` returns an empty entry list and `"retentionHours": 0` rather

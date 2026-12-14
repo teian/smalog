@@ -102,13 +102,16 @@ async fn create_sqlite(path: &Path, sql: &str) {
     let mut connection = SqliteConnection::connect_with(&connect_options)
         .await
         .unwrap();
-    connection.execute(sql).await.unwrap_or_else(|error| {
-        panic!(
-            "create SQLite fixture {} using {:?}: {error}",
-            path.display(),
-            sql.lines().next()
-        )
-    });
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut connection)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "create SQLite fixture {} using {:?}: {error}",
+                path.display(),
+                sql.lines().next()
+            )
+        });
     connection.close().await.unwrap();
 }
 
@@ -126,7 +129,10 @@ async fn create_source(path: &Path, mutation: &str) {
         .await
         .unwrap();
     if !mutation.is_empty() {
-        connection.execute(mutation).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(mutation))
+            .execute(&mut connection)
+            .await
+            .unwrap();
     }
     connection.close().await.unwrap();
 }
@@ -457,8 +463,8 @@ async fn gated_postgres_target_preflight_is_read_only_and_rejects_unrelated_sche
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target_url = postgres_url_with_schema(&url, &schema);
@@ -476,10 +482,12 @@ async fn gated_postgres_target_preflight_is_read_only_and_rejects_unrelated_sche
             .unwrap();
     assert_eq!(table_count, 0);
 
-    admin
-        .execute(format!("CREATE TABLE {schema}.foreign_data (id INTEGER)").as_str())
-        .await
-        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.foreign_data (id INTEGER)"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
     let error = preflight(&migration_options).await.unwrap_err();
     assert!(error.to_string().contains("unrelated non-empty target"));
     let table_count_after: i64 =
@@ -490,8 +498,8 @@ async fn gated_postgres_target_preflight_is_read_only_and_rejects_unrelated_sche
             .unwrap();
     assert_eq!(table_count_after, 1);
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

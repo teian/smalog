@@ -498,12 +498,10 @@ impl Db {
                 .after_connect(move |conn, _| {
                     let tz_name = tz_name.clone();
                     Box::pin(async move {
-                        sqlx::Executor::execute(&mut *conn, "SET client_encoding = 'UTF8'").await?;
-                        sqlx::Executor::execute(
-                            &mut *conn,
-                            format!("SET TIME ZONE '{}'", tz_name.replace('\'', "''")).as_str(),
-                        )
-                        .await?;
+                        sqlx::query("SELECT set_config('TimeZone', $1, false)")
+                            .bind(tz_name)
+                            .execute(&mut *conn)
+                            .await?;
                         Ok(())
                     })
                 })
@@ -839,7 +837,9 @@ impl Db {
              ORDER BY m.measured_at,i.serial_number"
         );
         with_pool!(self, |pool| {
-            let mut query = sqlx::query(&sql).bind(start).bind(end);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(start)
+                .bind(end);
             if let Some(serial) = serial {
                 query = query.bind(serial as i64);
             }
@@ -897,7 +897,7 @@ impl Db {
              {filter} ORDER BY i.serial_number"
         );
         with_pool!(self, |pool| {
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             if let Some(serial) = serial {
                 query = query.bind(serial as i64);
             }
@@ -937,7 +937,7 @@ impl Db {
              ORDER BY e.occurred_at DESC LIMIT 100"
         );
         with_pool!(self, |pool| {
-            let mut query = sqlx::query(&sql);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
             if let Some(serial) = serial {
                 query = query.bind(serial as i64);
             }
@@ -1178,7 +1178,7 @@ impl Db {
         );
         let rows: Vec<StatisticsRow> = match self {
             Db::Sqlite { pool, .. } => {
-                let mut query = sqlx::query_as(&sql)
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(date.to_string())
                     .bind(start)
                     .bind(end);
@@ -1188,7 +1188,10 @@ impl Db {
                 query.fetch_all(pool).await?
             }
             Db::Postgres { pool, .. } => {
-                let mut query = sqlx::query_as(&sql).bind(date).bind(start).bind(end);
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                    .bind(date)
+                    .bind(start)
+                    .bind(end);
                 if let Some(serial) = serial {
                     query = query.bind(serial as i64);
                 }
@@ -1462,7 +1465,9 @@ impl Db {
              ORDER BY s.measured_at,i.serial_number"
         );
         with_pool!(self, |pool| {
-            let mut query = sqlx::query(&sql).bind(start).bind(end);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(start)
+                .bind(end);
             if let Some(serial) = serial {
                 query = query.bind(serial as i64);
             }
@@ -1521,7 +1526,7 @@ impl Db {
         );
         match self {
             Db::Sqlite { pool, .. } => {
-                let mut query = sqlx::query(&sql);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 if !latest {
                     query = query.bind(start).bind(end);
                 }
@@ -1531,7 +1536,7 @@ impl Db {
                 group_diagnostic_rows(query.fetch_all(pool).await?)
             }
             Db::Postgres { pool, .. } => {
-                let mut query = sqlx::query(&sql);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
                 if !latest {
                     query = query.bind(start).bind(end);
                 }
@@ -2012,7 +2017,7 @@ async fn daily_rows_sqlite(
          WHERE y.daily_energy_wh IS NOT NULL{range_filter}{serial_filter}
          ORDER BY y.yield_date,i.serial_number"
     );
-    let mut query = sqlx::query_as(&sql);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
     if let (Some(start), Some(end)) = (start, end) {
         query = query.bind(start.to_string()).bind(end.to_string());
     }
@@ -2045,7 +2050,7 @@ async fn daily_rows_postgres(
          WHERE y.daily_energy_wh IS NOT NULL{range_filter}{serial_filter}
          ORDER BY y.yield_date,i.serial_number"
     );
-    let mut query = sqlx::query_as(&sql);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()));
     if let (Some(start), Some(end)) = (start, end) {
         query = query.bind(start).bind(end);
     }
@@ -2080,7 +2085,7 @@ async fn remember_timezone<DB>(pool: &sqlx::Pool<DB>, timezone: Tz) -> Result<()
 where
     DB: sqlx::Database,
     for<'q> &'q mut <DB as sqlx::Database>::Connection: sqlx::Executor<'q, Database = DB>,
-    for<'q> <DB as sqlx::Database>::Arguments<'q>: sqlx::IntoArguments<'q, DB>,
+    DB::Arguments: sqlx::IntoArguments<DB>,
     usize: sqlx::ColumnIndex<DB::Row>,
     String: for<'q> sqlx::Encode<'q, DB> + for<'q> sqlx::Decode<'q, DB> + sqlx::Type<DB>,
 {

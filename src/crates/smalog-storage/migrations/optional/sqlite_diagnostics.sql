@@ -10,6 +10,11 @@
 -- and plain rowids would be reused, breaking the monotonic cursor the read
 -- endpoints page with.
 
+CREATE TABLE IF NOT EXISTS poll_transmission_payloads (
+    payload_id INTEGER PRIMARY KEY,
+    data BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS poll_transmissions (
     transmission_id INTEGER PRIMARY KEY AUTOINCREMENT,
     -- Unix epoch milliseconds; the exchange's start.

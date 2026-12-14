@@ -423,8 +423,8 @@ async fn gated_postgres_maps_p45_fixture_to_the_same_canonical_values() {
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target = postgres_url_with_schema(&url, &schema);
@@ -450,50 +450,51 @@ async fn gated_postgres_maps_p45_fixture_to_the_same_canonical_values() {
     );
     assert_eq!(report.synthetic_zero_trackers.len(), 2);
 
-    let tracker: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(&format!(
-        "SELECT dc_power_w, dc_current_ma, dc_voltage_mv
+    let tracker: (Option<i32>, Option<i32>, Option<i32>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT dc_power_w, dc_current_ma, dc_voltage_mv
          FROM {schema}.mppt_measurements JOIN {schema}.inverter_measurements
              USING (measurement_id)
          WHERE measured_at = 200 AND tracker_number = 1"
-    ))
-    .fetch_one(&mut admin)
-    .await
-    .unwrap();
+        )))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
     assert_eq!(tracker, (Some(99), Some(4_444), None));
-    let battery: (i32, i32, i32, i32) = sqlx::query_as(&format!(
+    let battery: (i32, i32, i32, i32) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT state_of_charge_permille, voltage_mv, current_ma,
                 battery_measurements.temperature_millicelsius
          FROM {schema}.battery_measurements JOIN {schema}.inverter_measurements
              USING (measurement_id)
          WHERE measured_at = 200"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(battery, (550, 50_000, -1_234, 21_500));
-    let grid: (i32, i32) = sqlx::query_as(&format!(
+    let grid: (i32, i32) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT grid_import_power_w, grid_export_power_w
          FROM {schema}.inverter_measurements WHERE measured_at = 200"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(grid, (800, 700));
-    let counts: Vec<i64> = sqlx::query_scalar(&format!(
+    let counts: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.mppt_measurements
          JOIN {schema}.inverter_measurements USING (measurement_id)
          GROUP BY measured_at ORDER BY measured_at"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
     assert_eq!(counts, [1, 4, 2, 2]);
-    let sparse: Vec<PostgresMpptRow> = sqlx::query_as(&format!(
+    let sparse: Vec<PostgresMpptRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT tracker_number, dc_power_w, dc_current_ma, dc_voltage_mv
              FROM {schema}.mppt_measurements JOIN {schema}.inverter_measurements
                  USING (measurement_id)
              WHERE measured_at = 300 ORDER BY tracker_number"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
@@ -501,25 +502,26 @@ async fn gated_postgres_maps_p45_fixture_to_the_same_canonical_values() {
         sparse,
         [(5, Some(7), None, None), (255, None, Some(9), None)]
     );
-    let synthetic_parent: (i64, Option<i32>, Option<i64>) = sqlx::query_as(&format!(
-        "SELECT measured_at, ac_power_l1_w, energy_total_wh
+    let synthetic_parent: (i64, Option<i32>, Option<i64>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT measured_at, ac_power_l1_w, energy_total_wh
          FROM {schema}.inverter_measurements WHERE measured_at = 300"
-    ))
-    .fetch_one(&mut admin)
-    .await
-    .unwrap();
+        )))
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
     assert_eq!(synthetic_parent, (300, None, None));
-    let persisted_report: String = sqlx::query_scalar(&format!(
+    let persisted_report: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT report_metadata FROM {schema}.migration_runs"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert!(persisted_report.contains("\"synthetic_spot_data_x_measurements\""));
     assert!(persisted_report.contains("\"synthetic_zero_trackers\""));
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

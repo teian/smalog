@@ -48,20 +48,13 @@ poll_consumption = false
 #     persisting one would put a database write behind every log call. The
 #     journal or container log remains the durable copy.
 #
-# Hours to keep. 0 switches the respective ring off. For transmissions, rows
-# already stored are left alone (drop them deliberately, they are never
-# deleted on your behalf); 0 for the log keeps log content out of the
-# database entirely — where it never goes in the first place.
-transmission_log_retention_hours = 48
+# Hours to keep. The transmission log is compressed in the database.
+# Setting retention to 0 switches recording off and preserves stored rows.
+transmission_log_retention_hours = 720
 application_log_retention_hours = 48
-# Entry caps, the second bound. The retention window is the primary one;
-# these keep the ring bounded when the window alone would not — a short poll
-# interval, many collectors, or a verbose [log] level. At these defaults the
-# transmission tables stay near 20 MB on SQLite (48 MB on PostgreSQL) and the
-# in-memory log ring near 12 MB of RSS.
-# Note that a cap reached before the window elapses shortens the visible
-# history; the dashboard states the window it is actually showing.
-transmission_log_max_entries = 50000
+# Optional transmission row cap. 0 keeps all entries within the time window.
+# An explicit cap can shorten the visible history.
+transmission_log_max_entries = 0
 application_log_max_entries = 50000
 
 [plant]

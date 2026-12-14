@@ -332,7 +332,7 @@ impl PostgresFixture {
             std::process::id(),
             PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
-        sqlx::raw_sql(&format!("CREATE SCHEMA {schema}"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&mut admin)
             .await
             .unwrap();
@@ -384,10 +384,13 @@ impl PostgresFixture {
     }
 
     async fn cleanup(mut self) {
-        sqlx::raw_sql(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&mut self.admin)
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA {} CASCADE",
+            self.schema
+        )))
+        .execute(&mut self.admin)
+        .await
+        .unwrap();
         self.admin.close().await.unwrap();
     }
 }

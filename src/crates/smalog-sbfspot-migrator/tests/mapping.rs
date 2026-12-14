@@ -356,8 +356,8 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
         std::process::id(),
         PG_SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    admin
-        .execute(format!("CREATE SCHEMA {schema}").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&mut admin)
         .await
         .unwrap();
     let target = postgres_url_with_schema(&url, &schema);
@@ -372,21 +372,22 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
     assert_report(&report);
     assert_eq!(observer.max_rows, 1);
 
-    let counts: (i64, i64) = sqlx::query_as(&format!(
+    let counts: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT COUNT(*) FROM {schema}.inverters),
                 (SELECT COUNT(*) FROM {schema}.inverter_measurements)"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(counts, (3, 4));
-    let serial_ranges: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(&format!(
-        "SELECT serial_number, first_seen_at, last_seen_at
+    let serial_ranges: Vec<(i64, Option<i64>, Option<i64>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT serial_number, first_seen_at, last_seen_at
          FROM {schema}.inverters ORDER BY serial_number"
-    ))
-    .fetch_all(&mut admin)
-    .await
-    .unwrap();
+        )))
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
     assert_eq!(
         serial_ranges,
         [
@@ -395,10 +396,10 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
             (44, Some(400), Some(400)),
         ]
     );
-    let identity = sqlx::query(&format!(
+    let identity = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT device_name, model, firmware_version, configured_name, susy_id, transport
          FROM {schema}.inverters WHERE serial_number = 42"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -408,17 +409,17 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
     assert!(identity.try_get::<Option<String>, _>(3).unwrap().is_none());
     assert!(identity.try_get::<Option<i32>, _>(4).unwrap().is_none());
     assert!(identity.try_get::<Option<String>, _>(5).unwrap().is_none());
-    let measurement_ranges: Vec<(i64, i64, i64)> = sqlx::query_as(&format!(
+    let measurement_ranges: Vec<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT serial_number, MIN(measured_at), MAX(measured_at)
          FROM {schema}.inverter_measurements AS m
          JOIN {schema}.inverters AS i USING (inverter_id)
          GROUP BY serial_number ORDER BY serial_number"
-    ))
+    )))
     .fetch_all(&mut admin)
     .await
     .unwrap();
     assert_eq!(measurement_ranges, [(42, 100, 200), (43, 300, 300)]);
-    let values = sqlx::query(&format!(
+    let values = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT CAST(ac_power_l1_w AS BIGINT), CAST(ac_power_l2_w AS BIGINT),
                 CAST(ac_power_l3_w AS BIGINT), CAST(ac_current_l1_ma AS BIGINT),
                 CAST(ac_current_l2_ma AS BIGINT), CAST(ac_current_l3_ma AS BIGINT),
@@ -431,7 +432,7 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
          FROM {schema}.inverter_measurements AS m
          JOIN {schema}.inverters AS i USING (inverter_id)
          WHERE serial_number = 42 AND measured_at = 100"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -448,14 +449,14 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
         .map(Some)
         .collect::<Vec<_>>()
     );
-    let null_zero_status = sqlx::query(&format!(
+    let null_zero_status = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ac_power_l1_w, ac_power_l2_w, ac_current_l1_ma, ac_current_l2_ma,
                 ac_voltage_l1_mv, ac_voltage_l2_mv, device_status_code,
                 grid_relay_status_code
          FROM {schema}.inverter_measurements AS m
          JOIN {schema}.inverters AS i USING (inverter_id)
          WHERE serial_number = 42 AND measured_at = 150"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -481,23 +482,23 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
         ),
         (455, 0x00ff_fffd)
     );
-    let matching_count: i64 = sqlx::query_scalar(&format!(
+    let matching_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {schema}.inverter_measurements AS m
          JOIN {schema}.inverters AS i USING (inverter_id)
          WHERE serial_number = 42 AND measured_at = 200"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(matching_count, 1);
-    let synthetic = sqlx::query(&format!(
+    let synthetic = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT ac_power_l1_w, ac_power_l2_w, energy_today_wh, energy_total_wh,
                 operating_time_s, feed_in_time_s, device_status_code,
                 grid_relay_status_code, temperature_millicelsius
          FROM {schema}.inverter_measurements AS m
          JOIN {schema}.inverters AS i USING (inverter_id)
          WHERE serial_number = 43 AND measured_at = 300"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
@@ -521,17 +522,17 @@ async fn gated_postgres_maps_p44_fixture_to_the_same_canonical_values() {
     .unwrap();
     assert_report(&resumed);
     assert_eq!(resume_observer.max_rows, 0);
-    let resumed_counts: (i64, i64) = sqlx::query_as(&format!(
+    let resumed_counts: (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT COUNT(*) FROM {schema}.inverters),
                 (SELECT COUNT(*) FROM {schema}.inverter_measurements)"
-    ))
+    )))
     .fetch_one(&mut admin)
     .await
     .unwrap();
     assert_eq!(resumed_counts, (3, 4));
 
-    admin
-        .execute(format!("DROP SCHEMA {schema} CASCADE").as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
         .await
         .unwrap();
     admin.close().await.unwrap();

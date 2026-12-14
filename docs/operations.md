@@ -286,11 +286,11 @@ failed, and what did the service log around it":
   data.
 - **Application log** — the same records the journal has, over the same window.
 
-Both retain 48 hours by default. **Transmissions survive a restart**, so the
-exchanges leading up to a crash are still there afterwards; **the application
-log does not** — it lives in the service's memory, and after a crash the
-journal is where its last lines are. Filter transmissions by outcome `failed`
-to go straight to what broke.
+Transmissions are compressed in the database and retained for 30 days by
+default. They survive a service restart. The application log retains up to
+48 hours in memory. After a restart, earlier application messages are
+available in the journal. Filter transmissions by outcome `failed` to find
+failed exchanges.
 
 Every exchange carries one of four outcomes:
 
@@ -298,26 +298,19 @@ Every exchange carries one of four outcomes:
 |---|---|---|
 | `ok` | ok | At least one inverter answered with frames. |
 | `empty` | no answer | Nobody answered inside the retry budget. A real problem: range, a sleeping inverter, a busy adapter. |
-| `unsupported` | not available | Every addressed inverter answered SMA error 21 — the value does not exist on that model. An answer, not a failure. |
+| `unsupported` | not available | Every addressed inverter returned SMA error 21, or the collector skipped an optional query based on a remembered refusal. |
 | `failed` | failed | The exchange did not complete: transport error, protocol error, timeout while connecting. |
 
-**A refused query is asked once, then remembered.** The first `unsupported`
-answer per inverter and query is stored in `inverter_query_support`, and later
-cycles skip that query instead of spending a round trip on an answer that will
-not change — they still record it, at 0 ms, so the dashboard keeps showing why
-a value is absent. The memory expires after 30 days, so a firmware update that
-adds a value is picked up on its own. To force an immediate re-probe, delete
-the rows:
-
-```bash
-sqlite3 /var/lib/smalog/smalog.db 'DELETE FROM inverter_query_support;'
-```
+The collector rechecks production, operating status and archive data on each
+scheduled request. For optional queries such as inverter temperature, it stores
+refusals in `inverter_query_support`. A skipped request is recorded at 0 ms.
+At startup, smalog loads only refusals from the last 30 days.
 
 Two things to know when reading them:
 
 - If the row cap was reached before the retention window elapsed, the visible
-  history is shorter than 48 hours. The view says so — it reports the window it
-  is actually showing, not the configured one.
+  history is shorter than the configured window. The view reports the
+  available history.
 - A `dropped` count above zero means entries were discarded — by the entry
   cap, or for transmissions because the background writer fell behind. A gap
   is then a drop, not a quiet inverter.
@@ -330,12 +323,9 @@ untouched.
 
 ### Cost and exposure
 
-At the default caps the transmission tables cost about **20 MB on SQLite** and
-about **48 MB on PostgreSQL**, indexes included, and the in-memory log ring
-costs about **12 MB of RSS**. Lower
-`service.transmission_log_max_entries` and
-`service.application_log_max_entries` on a constrained host; see
-[configuration](configuration.md#sizing-the-diagnostics-rings).
+Transmission storage grows with poll frequency and the number of devices.
+The age limit applies by default. Set `service.transmission_log_max_entries`
+to impose a row cap as well. See [configuration](configuration.md#sizing-the-diagnostics-rings).
 
 Log content is never written to the database, so it is not included in a
 backup and does not outlive the process. It is still reachable through the

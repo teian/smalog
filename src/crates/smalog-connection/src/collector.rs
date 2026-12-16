@@ -18,17 +18,20 @@ use crate::connection::{ClockMode, Connection, RequestReply, SyncOutcome, UserGr
 use crate::error::Result;
 use crate::query_support::QuerySupportStore;
 use crate::smadata2::archive::{
-    day_request_window, event_command, event_request_window, month_request_window,
-    process_day_frames, process_event_frames, process_month_frames,
+    archive_readings, backfill_day, backfill_month, day_request_window, event_command,
+    event_request_window, month_request_window, process_day_frames, process_event_frames,
+    process_month_frames,
 };
 use crate::smadata2::commands::{QueryKind, CMD_ARCHIVE_DAY, CMD_ARCHIVE_MONTH};
-use crate::smadata2::decode::decode_spot_records;
+use crate::smadata2::decode::{decode_spot_records, spot_readings};
 use crate::smadata2::inverter::InverterData;
 use crate::speedwire::packet::Datagram;
 use crate::transmission::{
     PollTransmission, TransmissionKind, TransmissionOutcome, TransmissionSink,
 };
-use smalog_observation::PollCycleObservation;
+use smalog_observation::{
+    InverterDailyYield, InverterEnergySample, PollCycleObservation, UnixSeconds, WattHours,
+};
 
 /// Poll behaviour toggles (SBFspot CalcMissingSpot / consumption).
 #[derive(Debug, Clone, Copy, Default)]
@@ -168,6 +171,29 @@ impl Collector {
                     let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
                     if count > 0 {
                         transmission.frames_by_serial.insert(*serial, count);
+                    }
+                }
+                let spot = matches!(kind, TransmissionKind::Spot(_));
+                let limit = if spot { 128 } else { 12 };
+                let mut serials: Vec<_> = reply.frames.iter().collect();
+                serials.sort_unstable_by_key(|(serial, _)| **serial);
+                for (serial, frames) in serials {
+                    let datagrams = frames.iter().filter_map(|frame| Datagram::parse(frame));
+                    let readings: Box<dyn Iterator<Item = String>> = if spot {
+                        Box::new(datagrams.flat_map(|frame| spot_readings(&frame)))
+                    } else {
+                        Box::new(datagrams.flat_map(|frame| archive_readings(&frame, events)))
+                    };
+                    let remaining = (limit + 1usize).saturating_sub(transmission.readings.len());
+                    transmission.readings.extend(
+                        readings
+                            .take(remaining)
+                            .map(|reading| format!("#{serial} · {reading}")),
+                    );
+                    if transmission.readings.len() > limit {
+                        transmission.readings.truncate(limit);
+                        transmission.readings.push("…".to_owned());
+                        break;
                     }
                 }
                 transmission.total_frames = transmission
@@ -709,6 +735,89 @@ impl Collector {
         }
     }
 
+    /// Open an archive-only session without setting the inverter clock.
+    pub async fn begin_archive(&mut self) -> Result<Vec<crate::connection::DeviceId>> {
+        self.begin_recorded().await?;
+        if let Err(error) = self.login_recorded().await {
+            self.end_recorded().await;
+            return Err(error);
+        }
+        Ok(self.connector.devices())
+    }
+
+    /// Log off an archive-only session.
+    pub async fn end_archive(&mut self) {
+        self.end_recorded().await;
+    }
+
+    /// Decode valid five-minute archive intervals in a half-open UTC window.
+    pub async fn read_archive_day(
+        &mut self,
+        serial: u32,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<InverterEnergySample>> {
+        let reply = self.request_day(start - 600, end - 1).await?;
+        Ok(backfill_day(archive_frames(&reply, serial)?, start, end))
+    }
+
+    /// Decode daily yields from consecutive counters in a local calendar month.
+    pub async fn read_archive_month(
+        &mut self,
+        serial: u32,
+        year: i32,
+        month: u32,
+    ) -> Result<Vec<InverterDailyYield>> {
+        if !self.offsets_probed {
+            self.probe_month_offsets().await;
+            self.offsets_probed = true;
+        }
+        let reply = self
+            .request_month(year, month, TransmissionKind::MonthArchive)
+            .await?;
+        let offset = self.month_offsets.get(&serial).copied().unwrap_or_default();
+        Ok(backfill_month(
+            archive_frames(&reply, serial)?,
+            year,
+            month,
+            offset,
+            self.tz,
+        )
+        .into_iter()
+        .map(|record| InverterDailyYield {
+            measured_at: UnixSeconds::new(record.datetime),
+            total_energy: WattHours::new(record.total_wh),
+            daily_energy: WattHours::new(record.day_wh),
+        })
+        .collect())
+    }
+
+    async fn request_day(&mut self, first: i64, last: i64) -> Result<RequestReply> {
+        let bound = |value| {
+            u32::try_from(value)
+                .map_err(|_| crate::Error::Protocol("invalid archive timestamp".into()))
+        };
+        self.request_recorded(
+            TransmissionKind::DayArchive,
+            CMD_ARCHIVE_DAY,
+            bound(first)?,
+            bound(last)?,
+            false,
+        )
+        .await
+    }
+
+    async fn request_month(
+        &mut self,
+        year: i32,
+        month: u32,
+        kind: TransmissionKind,
+    ) -> Result<RequestReply> {
+        let (first, last) = month_request_window(year, month, self.tz);
+        self.request_recorded(kind, CMD_ARCHIVE_MONTH, first, last, false)
+            .await
+    }
+
     async fn fetch_day(&mut self) {
         if !self.offsets_probed {
             self.probe_month_offsets().await;
@@ -716,16 +825,7 @@ impl Collector {
         }
         let now = Utc::now().timestamp();
         let (target_day, first, last) = day_request_window(now, self.tz);
-        let map = match self
-            .request_recorded(
-                TransmissionKind::DayArchive,
-                CMD_ARCHIVE_DAY,
-                first,
-                last,
-                false,
-            )
-            .await
-        {
+        let map = match self.request_day(i64::from(first), i64::from(last)).await {
             Ok(m) => m,
             Err(e) => {
                 warn!(error = %e, "day archive failed");
@@ -743,15 +843,8 @@ impl Collector {
 
     async fn probe_month_offsets(&mut self) {
         let now = Utc::now();
-        let (first, last) = month_request_window(now.year(), now.month(), self.tz);
         let Ok(map) = self
-            .request_recorded(
-                TransmissionKind::MonthOffsetProbe,
-                CMD_ARCHIVE_MONTH,
-                first,
-                last,
-                false,
-            )
+            .request_month(now.year(), now.month(), TransmissionKind::MonthOffsetProbe)
             .await
         else {
             return;
@@ -782,24 +875,23 @@ impl Collector {
     async fn fetch_month(&mut self, months: u32) {
         let now = Utc::now();
         let (mut y, mut m) = (now.year(), now.month());
-        for _ in 0..months {
-            let (first, last) = month_request_window(y, m, self.tz);
+        for month_index in 0..months {
             if let Ok(map) = self
-                .request_recorded(
-                    TransmissionKind::MonthArchive,
-                    CMD_ARCHIVE_MONTH,
-                    first,
-                    last,
-                    false,
-                )
+                .request_month(y, m, TransmissionKind::MonthArchive)
                 .await
             {
                 for (serial, frames) in map.frames {
                     let off = self.month_offsets.get(&serial).copied().unwrap_or(0);
                     let (md, has) = process_month_frames(&frames, m, off);
                     if let Some(i) = self.index_of(serial) {
-                        self.inverters[i].month_data = md;
-                        self.inverters[i].has_month_data = has;
+                        if month_index == 0 {
+                            self.inverters[i].month_data = md;
+                        } else {
+                            self.inverters[i]
+                                .month_data
+                                .extend(md.into_iter().filter(|row| row.datetime != 0));
+                        }
+                        self.inverters[i].has_month_data |= has;
                     }
                 }
             }
@@ -895,6 +987,17 @@ pub(crate) fn calc_missing_spot(inv: &mut InverterData) {
     }
 }
 
+fn archive_frames(reply: &RequestReply, serial: u32) -> Result<&[Vec<u8>]> {
+    if reply.unsupported.contains(&serial) {
+        return Err(crate::Error::Unsupported("inverter archive"));
+    }
+    reply
+        .frames
+        .get(&serial)
+        .map(Vec::as_slice)
+        .ok_or(crate::Error::Timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -906,6 +1009,106 @@ mod tests {
     use super::*;
     use crate::connection::{DeviceId, SyncOutcome};
     use crate::error::Error;
+
+    struct MonthConnector {
+        windows: std::collections::VecDeque<Result<RequestReply>>,
+    }
+
+    #[async_trait]
+    impl Connection for MonthConnector {
+        fn communication(
+            &self,
+        ) -> (
+            smalog_observation::ProtocolFamily,
+            smalog_observation::Transport,
+        ) {
+            (
+                smalog_observation::ProtocolFamily::SmaData2Plus,
+                smalog_observation::Transport::Ethernet,
+            )
+        }
+
+        fn devices(&self) -> Vec<DeviceId> {
+            vec![DeviceId {
+                serial: 42,
+                susy_id: 1,
+                address: "test".into(),
+            }]
+        }
+
+        fn user_group(&self) -> UserGroup {
+            UserGroup::User
+        }
+        async fn begin(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn login_all(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn end(&mut self) {}
+
+        async fn request_all(
+            &mut self,
+            command: u32,
+            _: u32,
+            _: u32,
+            _: bool,
+        ) -> Result<RequestReply> {
+            assert_eq!(command, CMD_ARCHIVE_MONTH);
+            self.windows.pop_front().expect("expected month request")
+        }
+
+        async fn set_clock(&mut self, _: ClockMode) -> Result<SyncOutcome> {
+            panic!("archive-only session must not set the clock");
+        }
+    }
+
+    #[tokio::test]
+    async fn monthly_collection_retains_successes_on_either_side_of_a_failed_window() {
+        use crate::smadata2::archive::energy_frame;
+        let now = Utc::now();
+        let reply = |year, month| {
+            let time = chrono::NaiveDate::from_ymd_opt(year, month, 1)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp();
+            RequestReply::from_frames(HashMap::from([(
+                42,
+                vec![energy_frame(&[(time - 86_400, 100), (time, 112)])],
+            )]))
+        };
+        let (prior_year, prior_month) = prev_month(now.year(), now.month());
+        let (older_year, older_month) = prev_month(prior_year, prior_month);
+        let connector = MonthConnector {
+            windows: [
+                Ok(reply(now.year(), now.month())),
+                Err(Error::Timeout),
+                Ok(reply(older_year, older_month)),
+            ]
+            .into(),
+        };
+        let mut collector = Collector::new(Box::new(connector), Tz::UTC, PollOptions::default());
+        collector.begin_archive().await.unwrap();
+        collector.rebuild_inverters();
+        collector.fetch_month(3).await;
+        collector.end_archive().await;
+        let cycle = collector.observations().unwrap();
+        let yields = cycle.inverters[0].month_yield_archive.completed().unwrap();
+        assert_eq!(yields.len(), 2);
+        assert!(yields.iter().all(|sample| sample.daily_energy.get() == 12));
+        assert!(matches!(
+            archive_frames(&RequestReply::default(), 42),
+            Err(Error::Timeout)
+        ));
+        assert!(archive_frames(
+            &RequestReply::from_frames(HashMap::from([(42, vec![])])),
+            42
+        )
+        .unwrap()
+        .is_empty());
+    }
 
     #[derive(Default)]
     struct FlakyState {

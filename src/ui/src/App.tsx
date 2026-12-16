@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type MouseEvent, useEffect, useMemo, useState } from "react";
 import {
   fetchInverters,
   fetchStatus,
@@ -17,23 +17,54 @@ import {
   DiagnosticsView,
   type DiagnosticSection,
 } from "@/components/DiagnosticsView";
+import { ArchiveBackfillView } from "@/components/ArchiveBackfillView";
 import { SystemView, type SystemTab } from "@/components/SystemView";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { type Language, useI18n } from "@/lib/i18n";
+import { dashboardHref, readDashboardRoute, RANGES, SYSTEM_TABS, type DashboardRoute } from "@/lib/dashboardRoute";
 
-const RANGES: Range[] = ["day", "week", "month", "year"];
-const SYSTEM_TABS: SystemTab[] = ["transmissions", "log"];
+function readLocation() {
+  return readDashboardRoute(window.location.pathname, window.location.search);
+}
 
 export default function App() {
   const { language, setLanguage, t } = useI18n();
   const [status, setStatus] = useState<Status | null>(null);
   const [inverters, setInverters] = useState<Inverter[]>([]);
-  const [range, setRange] = useState<Range>("day");
-  const [serial, setSerial] = useState<number | null>(null); // null = aggregate
-  const [section, setSection] = useState<DashboardSection>("energy");
-  // Kept in App so the choice survives leaving and re-entering the area.
-  const [systemTab, setSystemTab] = useState<SystemTab>("transmissions");
+  const [route, setRoute] = useState(readLocation);
+  const { section, range, serial, systemTab, period } = route;
+  const archiveTab = section === "system" && systemTab === "archive";
+  useEffect(() => {
+    if (window.location.pathname === "/") {
+      window.history.replaceState(null, "", dashboardHref(readLocation()));
+    }
+    const onPopState = () => setRoute(readLocation());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  function navigate(next: DashboardRoute, replace = false) {
+    const href = dashboardHref(next);
+    if (href === window.location.pathname + window.location.search) return;
+    if (replace) window.history.replaceState(null, "", href);
+    else window.history.pushState(null, "", href);
+    setRoute(next);
+  }
+
+  function sectionRoute(next: DashboardSection): DashboardRoute {
+    return next === section ? route : {
+      ...route, section: next, range: "day", systemTab: "transmissions", period: null,
+      hiddenSeries: [], outcome: "", level: "", search: "",
+    };
+  }
+
+  function navigateSection(event: MouseEvent<HTMLAnchorElement>, next: DashboardSection) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigate(sectionRoute(next));
+  }
+
   const [refreshKey, setRefreshKey] = useState(0);
   // The last poll failed. The data stays on screen; only the badge changes.
   const [offline, setOffline] = useState(false);
@@ -121,7 +152,11 @@ export default function App() {
       </header>
 
       <div className="grid min-w-0 gap-6 lg:grid-cols-[14rem_minmax(0,1fr)]">
-        <DashboardNavigation active={section} onChange={setSection} />
+        <DashboardNavigation
+          active={section}
+          hrefFor={(next) => dashboardHref(sectionRoute(next))}
+          onNavigate={navigateSection}
+        />
 
         <main className="flex min-w-0 flex-col gap-6">
           {section === "energy" && <StatusCards status={status} />}
@@ -130,33 +165,36 @@ export default function App() {
             <CardHeader className="flex-col gap-3 space-y-0 xl:flex-row xl:items-center xl:justify-between">
               <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center">
                 <CardTitle className="text-foreground">
-                  {sectionTitle} — {heading}
+                  {archiveTab ? t("archiveBackfill") : `${sectionTitle} — ${heading}`}
                 </CardTitle>
-                <label className="sr-only" htmlFor="inverter">
-                  {t("inverter")}
-                </label>
-                <select
-                  id="inverter"
-                  className="min-h-9 w-full rounded-md border bg-background px-2 py-1 text-sm sm:w-auto"
-                  value={serial === null ? "all" : String(serial)}
-                  onChange={(event) =>
-                    setSerial(
-                      event.target.value === "all"
-                        ? null
-                        : Number(event.target.value),
-                    )
-                  }
-                >
-                  <option value="all">{t("allInverters")}</option>
-                  {inverters.map((inverter) => (
-                    <option key={inverter.serial} value={inverter.serial}>
-                      {inverter.name || `#${inverter.serial}`}
-                    </option>
-                  ))}
-                </select>
+                {!archiveTab && (
+                  <>
+                    <label className="sr-only" htmlFor="inverter">
+                      {t("inverter")}
+                    </label>
+                    <select
+                      id="inverter"
+                      className="min-h-9 w-full rounded-md border bg-background px-2 py-1 text-sm sm:w-auto"
+                      value={serial === null ? "all" : String(serial)}
+                      onChange={(event) =>
+                        navigate({ ...route, serial: event.target.value === "all" ? null : Number(event.target.value), hiddenSeries: [] })
+                      }
+                    >
+                      <option value="all">{t("allInverters")}</option>
+                      {serial !== null && !inverters.some((inverter) => inverter.serial === serial) && (
+                        <option value={serial}>{heading}</option>
+                      )}
+                      {inverters.map((inverter) => (
+                        <option key={inverter.serial} value={inverter.serial}>
+                          {inverter.name || `#${inverter.serial}`}
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
               </div>
               {section === "energy" && (
-                <Tabs value={range} onValueChange={(v) => setRange(v as Range)}>
+                <Tabs value={range} onValueChange={(v) => navigate({ ...route, range: v as Range, period: null, hiddenSeries: [] })}>
                   <TabsList className="grid w-full grid-cols-4 sm:w-auto">
                     {RANGES.map((r) => (
                       <TabsTrigger key={r} value={r} className="capitalize">
@@ -169,15 +207,15 @@ export default function App() {
               {section === "system" && (
                 <Tabs
                   value={systemTab}
-                  onValueChange={(value) => setSystemTab(value as SystemTab)}
+                  onValueChange={(value) => navigate({ ...route, systemTab: value as SystemTab, search: "" })}
                 >
                   <TabsList
                     aria-label={t("systemTabs")}
-                    className="grid w-full grid-cols-2 sm:w-auto"
+                    className="grid h-auto min-h-9 w-full grid-cols-3 sm:w-auto"
                   >
                     {SYSTEM_TABS.map((tab) => (
-                      <TabsTrigger key={tab} value={tab}>
-                        {t(tab === "transmissions" ? "transmissions" : "applicationLog")}
+                      <TabsTrigger key={tab} value={tab} className="min-w-0 whitespace-normal text-center">
+                        {t(tab === "archive" ? "archiveBackfill" : tab === "transmissions" ? "transmissions" : "applicationLog")}
                       </TabsTrigger>
                     ))}
                   </TabsList>
@@ -190,9 +228,24 @@ export default function App() {
                   range={range}
                   serial={serial}
                   inverterName={heading}
+                  period={period}
+                  onPeriodChange={(period) => navigate({ ...route, period })}
+                  hiddenSeries={route.hiddenSeries}
+                  onHiddenSeriesChange={(hiddenSeries) => navigate({ ...route, hiddenSeries })}
                 />
+              ) : archiveTab ? (
+                <ArchiveBackfillView />
               ) : section === "system" ? (
-                <SystemView tab={systemTab} serial={serial} />
+                <SystemView
+                  tab={systemTab}
+                  serial={serial}
+                  outcome={route.outcome}
+                  level={route.level}
+                  search={route.search}
+                  onOutcomeChange={(outcome) => navigate({ ...route, outcome })}
+                  onLevelChange={(level) => navigate({ ...route, level })}
+                  onSearchChange={(search) => navigate({ ...route, search }, true)}
+                />
               ) : (
                 <DiagnosticsView
                   serial={serial}

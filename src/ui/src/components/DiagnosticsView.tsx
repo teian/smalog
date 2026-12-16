@@ -33,6 +33,8 @@ import {
 } from "@/components/ui/card";
 import {
   ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
   ChartTooltip,
   ChartTooltipContent,
   type ChartConfig,
@@ -180,7 +182,19 @@ function InverterDiagnosticPanel({
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
-        <div className="grid gap-3 sm:grid-cols-2 2xl:grid-cols-4">
+        <div
+          className={`grid gap-3 sm:grid-cols-2 ${section === "device" ? "2xl:grid-cols-5" : "2xl:grid-cols-4"}`}
+        >
+          {section === "device" && (
+            <DiagnosticMetric
+              label={t("dailyYield")}
+              value={
+                inverter.dailyEnergy == null
+                  ? "—"
+                  : formatEnergyKilowattHours(inverter.dailyEnergy, locale)
+              }
+            />
+          )}
           {section === "device" && (
             <DiagnosticMetric
               label={t("lifetimeEnergy")}
@@ -423,6 +437,10 @@ function MpptChart({ inverter }: { inverter: InverterDiagnostics }) {
         <ChartContainer config={config} className="h-[280px] w-full aspect-auto">
           <ComposedChart accessibilityLayer data={rows}>
             <CartesianGrid vertical={false} />
+            <ChartLegend
+              verticalAlign="top"
+              content={<ChartLegendContent className="flex-wrap gap-x-4 gap-y-1 text-xs" />}
+            />
             <XAxis
               dataKey="label"
               axisLine={false}
@@ -508,6 +526,10 @@ function GridChart({ inverter }: { inverter: InverterDiagnostics }) {
         <ChartContainer config={config} className="h-[280px] w-full aspect-auto">
           <ComposedChart accessibilityLayer data={rows}>
             <CartesianGrid vertical={false} />
+            <ChartLegend
+              verticalAlign="top"
+              content={<ChartLegendContent className="flex-wrap gap-x-4 gap-y-1 text-xs" />}
+            />
             <XAxis
               dataKey="label"
               axisLine={false}

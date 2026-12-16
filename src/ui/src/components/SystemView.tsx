@@ -25,7 +25,7 @@ import { Button } from "@/components/ui/button";
 import { ApplicationLogView } from "@/components/ApplicationLogView";
 import { TransmissionsTable } from "@/components/TransmissionsTable";
 
-export type SystemTab = "transmissions" | "log";
+export type SystemTab = "transmissions" | "log" | "archive";
 
 /** Entries held in the browser. The retained window is up to two days, so it
  *  is paged rather than loaded. */
@@ -234,15 +234,18 @@ export function LoadOlder({
 }
 
 export function SystemView({
-  tab,
-  serial,
+  tab, serial, outcome, level, search, onOutcomeChange, onLevelChange, onSearchChange,
 }: {
   tab: SystemTab;
   serial: number | null;
+  outcome: TransmissionOutcome | "";
+  level: LogLevel | "";
+  search: string;
+  onOutcomeChange: (outcome: TransmissionOutcome | "") => void;
+  onLevelChange: (level: LogLevel | "") => void;
+  onSearchChange: (search: string) => void;
 }) {
   const [paused, setPaused] = useState(false);
-  const [outcome, setOutcome] = useState<TransmissionOutcome | "">("");
-  const [level, setLevel] = useState<LogLevel | "">("");
 
   const loadTransmissions = useCallback(
     (query: { since?: number | null; before?: number | null; limit: number }) =>
@@ -274,7 +277,9 @@ export function SystemView({
       <TransmissionsTable
         view={transmissions}
         outcome={outcome}
-        onOutcomeChange={setOutcome}
+        onOutcomeChange={onOutcomeChange}
+        search={search}
+        onSearchChange={onSearchChange}
         paused={paused}
         onTogglePause={togglePause}
       />
@@ -284,7 +289,9 @@ export function SystemView({
     <ApplicationLogView
       view={logs}
       level={level}
-      onLevelChange={setLevel}
+      onLevelChange={onLevelChange}
+      search={search}
+      onSearchChange={onSearchChange}
       paused={paused}
       onTogglePause={togglePause}
     />

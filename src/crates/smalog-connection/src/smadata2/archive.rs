@@ -82,16 +82,90 @@ fn local_midnight(t: i64, tz: Tz) -> DateTime<Tz> {
 /// (the Bluetooth transport normalizes to the same layout), so both
 /// transports share this.
 pub fn process_day_frames(frames: &[Vec<u8>], target_day: u32, tz: Tz) -> (Vec<DayData>, bool) {
-    let mut recs: Vec<(i64, u64)> = Vec::new();
-    for f in frames {
-        let Some(d) = Datagram::parse(f) else {
-            continue;
-        };
-        for rec in records(&d, 12) {
-            recs.push((get_long(rec, 0) as i64, get_longlong(rec, 4) as u64));
-        }
-    }
-    process_day_records(&recs, target_day, tz)
+    process_day_records(&energy_records(frames).collect::<Vec<_>>(), target_day, tz)
+}
+
+fn energy_records(frames: &[Vec<u8>]) -> impl Iterator<Item = (i64, u64)> + '_ {
+    frames
+        .iter()
+        .filter_map(|frame| Datagram::parse(frame))
+        .flat_map(|frame| {
+            frame.records().as_chunks::<12>().0.iter().map(|record| {
+                (
+                    i64::from(get_ulong(record, 0)),
+                    get_longlong(record, 4) as u64,
+                )
+            })
+        })
+}
+
+pub(crate) fn backfill_day(
+    frames: &[Vec<u8>],
+    start: i64,
+    end: i64,
+) -> Vec<smalog_observation::InverterEnergySample> {
+    use smalog_observation::{InverterEnergySample, UnixSeconds, WattHours, Watts};
+
+    let mut previous = None;
+    energy_records(frames)
+        .filter_map(|(timestamp, total)| {
+            let total = i64::try_from(total).ok()?;
+            if timestamp % 300 != 0 || timestamp < start - 300 || timestamp >= end {
+                return None;
+            }
+            if previous.is_some_and(|(time, _)| timestamp <= time) {
+                return None;
+            }
+            let (time, baseline) = previous.replace((timestamp, total))?;
+            if timestamp < start || timestamp - time != 300 || total < baseline {
+                return None;
+            }
+            let power = i32::try_from((total - baseline).checked_mul(12)?).ok()?;
+            Some(InverterEnergySample {
+                measured_at: UnixSeconds::new(timestamp),
+                total_energy: WattHours::new(total),
+                power: Watts::new(power),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn backfill_month(
+    frames: &[Vec<u8>],
+    year: i32,
+    month: u32,
+    offset: i64,
+    tz: Tz,
+) -> Vec<MonthData> {
+    let mut previous = None;
+    energy_records(frames)
+        .filter_map(|(timestamp, total)| {
+            if timestamp == 0 {
+                return None;
+            }
+            let timestamp = timestamp.checked_add(offset)?;
+            let date = DateTime::from_timestamp(timestamp, 0)?
+                .with_timezone(&tz)
+                .date_naive();
+            let total = i64::try_from(total).ok()?;
+            if previous.is_some_and(|(day, _)| date <= day) {
+                return None;
+            }
+            let (day, baseline) = previous.replace((date, total))?;
+            if day.succ_opt() != Some(date)
+                || date.year() != year
+                || date.month() != month
+                || total < baseline
+            {
+                return None;
+            }
+            Some(MonthData {
+                datetime: timestamp,
+                total_wh: total,
+                day_wh: total - baseline,
+            })
+        })
+        .collect()
 }
 
 /// Validate and slot day-archive records into 288 five-minute slots.
@@ -228,9 +302,111 @@ pub fn days_in_month(year: i32, month: u32) -> u32 {
         .num_days() as u32
 }
 
+pub(crate) fn archive_readings<'a>(
+    frame: &Datagram<'a>,
+    events: bool,
+) -> impl Iterator<Item = String> + 'a {
+    frame
+        .records()
+        .chunks_exact(if events { 48 } else { 12 })
+        .filter_map(move |record| {
+            let timestamp = DateTime::from_timestamp(i64::from(get_long(record, 0)), 0)?;
+            if timestamp.timestamp() <= 0 {
+                return None;
+            }
+            let timestamp = timestamp.format("%Y-%m-%d %H:%M UTC");
+            if events {
+                let code = get_ushort(record, 12);
+                return Some(format!("{timestamp} · Event {code}"));
+            }
+            let total_wh = get_longlong(record, 4) as u64;
+            (total_wh != NAN_U64).then(|| format!("{timestamp} · Total yield = {total_wh} Wh"))
+        })
+}
+
 /// Iterate fixed-size records in the record area of a datagram
 /// (`for (x = 41; x < packetposition - 3; x += recordsize)` in raw
 /// datagram coordinates, bounds-checked).
 fn records<'a>(d: &'a Datagram, recordsize: usize) -> impl Iterator<Item = &'a [u8]> {
     d.records().chunks_exact(recordsize)
+}
+
+#[cfg(test)]
+pub(crate) fn energy_frame(samples: &[(i64, u64)]) -> Vec<u8> {
+    use crate::speedwire::packet::{ETH_L2SIGNATURE, HDR_LEN, REC_START};
+
+    let mut buffer = vec![0; REC_START];
+    buffer[..4].copy_from_slice(b"SMA\0");
+    buffer[14..18].copy_from_slice(&ETH_L2SIGNATURE.to_le_bytes());
+    for &(timestamp, total) in samples {
+        buffer.extend_from_slice(&u32::try_from(timestamp).unwrap().to_le_bytes());
+        buffer.extend_from_slice(&total.to_le_bytes());
+    }
+    buffer.extend_from_slice(&[0; 4]);
+    let length = u16::try_from(buffer.len() - HDR_LEN).unwrap();
+    buffer[12..14].copy_from_slice(&length.to_be_bytes());
+    buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono_tz::Europe::Berlin;
+
+    fn timestamp(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+        Berlin
+            .with_ymd_and_hms(year, month, day, hour, 0, 0)
+            .unwrap()
+            .timestamp()
+    }
+
+    #[test]
+    fn backfill_preserves_both_fallback_hours_and_skips_gaps_and_resets() {
+        let start = timestamp(2025, 10, 26, 0);
+        let end = timestamp(2025, 10, 27, 0);
+        let frame = energy_frame(&[
+            (start - 300, 10),
+            (start, 10),
+            (start + 600, 20),
+            (start + 900, 2),
+            (start + 1_200, 3),
+            (start + 7_200, 8),
+            (start + 7_500, 9),
+            (start + 10_800, 12),
+            (start + 11_100, 13),
+            (end, 30),
+        ]);
+        let data = backfill_day(&[frame], start, end);
+        let samples: Vec<_> = data
+            .iter()
+            .map(|sample| (sample.measured_at.get() - start, sample.power.get()))
+            .collect();
+        assert_eq!(samples, [(0, 0), (1_200, 12), (7_500, 12), (11_100, 12)]);
+
+        let start = timestamp(2025, 3, 30, 0);
+        let end = timestamp(2025, 3, 31, 0);
+        let frame = energy_frame(&[(end - 600, 42), (end - 300, 44), (end, 45)]);
+        let data = backfill_day(&[frame], start, end);
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].measured_at.get(), end - 300);
+    }
+
+    #[test]
+    fn monthly_backfill_uses_local_consecutive_days_and_previous_month_baseline() {
+        let frame = energy_frame(&[
+            (timestamp(2025, 3, 31, 0), 100),
+            (timestamp(2025, 4, 1, 0), 112),
+            (timestamp(2025, 4, 3, 0), 120),
+            (timestamp(2025, 4, 4, 0), 108),
+            (timestamp(2025, 4, 5, 0), 108),
+            (timestamp(2025, 5, 1, 0), 130),
+        ]);
+        let rows = backfill_month(&[frame], 2025, 4, 0, Berlin);
+        assert_eq!(
+            rows.iter().map(|row| row.day_wh).collect::<Vec<_>>(),
+            [12, 0]
+        );
+        assert_eq!(rows[0].datetime, timestamp(2025, 4, 1, 0));
+        assert!(backfill_month(&[], 2025, 4, 0, Berlin).is_empty());
+    }
 }

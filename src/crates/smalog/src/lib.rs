@@ -10,6 +10,7 @@
 
 pub mod alerts;
 pub mod applog;
+pub mod archive_backfill;
 pub mod config;
 pub mod daylight;
 pub mod diagnostics;

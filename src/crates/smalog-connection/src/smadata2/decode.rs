@@ -10,6 +10,9 @@ use crate::speedwire::packet::{get_long, get_longlong, get_ulong, Datagram, REC_
 /// Record size from the response header:
 /// `4 * (longWords − 9) / (last − first + 1)`; observed 16 / 28 / 40.
 pub fn record_size(d: &Datagram) -> Option<usize> {
+    if d.buf.len() < REC_START {
+        return None;
+    }
     let longwords = d.buf[18] as u32;
     let first = get_ulong(d.buf, 46);
     let last = get_ulong(d.buf, 50);
@@ -72,17 +75,109 @@ fn string_value(rec: &[u8]) -> Option<String> {
 
 /// Decode all records of one (fragment) response into `inv`.
 pub fn decode_spot_records(d: &Datagram, inv: &mut InverterData) {
-    let Some(recordsize) = record_size(d) else {
-        return;
-    };
-    let buf = d.buf;
-    let end = buf.len().saturating_sub(4);
-    let mut ii = REC_START;
-    while ii < end && ii + recordsize <= buf.len() {
-        let rec = &buf[ii..ii + recordsize];
-        decode_record(rec, recordsize, inv);
-        ii += recordsize;
+    for record in spot_records(d) {
+        decode_record(record, record.len(), inv);
     }
+}
+
+fn spot_records<'a>(d: &Datagram<'a>) -> impl Iterator<Item = &'a [u8]> {
+    let records = d.records();
+    record_size(d)
+        .filter(|size| *size >= 16)
+        .into_iter()
+        .flat_map(move |size| records.chunks_exact(size))
+}
+
+pub(crate) fn spot_readings<'a>(d: &Datagram<'a>) -> impl Iterator<Item = String> + 'a {
+    spot_records(d)
+        .filter(|record| matches!(record.len(), 16 | 28 | 40))
+        .filter_map(format_reading)
+}
+
+fn format_reading(record: &[u8]) -> Option<String> {
+    let code = get_ulong(record, 0);
+    let code_lri = code & 0x00FF_FF00;
+    let channel = code & 0xff;
+    let (label, unit, scale) = match code_lri {
+        lri::GRID_MS_TOT_W => ("AC total power", "W", 1),
+        lri::GRID_MS_WPHS_A => ("AC power L1", "W", 1),
+        lri::GRID_MS_WPHS_B => ("AC power L2", "W", 1),
+        lri::GRID_MS_WPHS_C => ("AC power L3", "W", 1),
+        lri::GRID_MS_PH_VPHS_A => ("AC voltage L1", "V", 100),
+        lri::GRID_MS_PH_VPHS_B => ("AC voltage L2", "V", 100),
+        lri::GRID_MS_PH_VPHS_C => ("AC voltage L3", "V", 100),
+        lri::GRID_MS_APHS_A | lri::GRID_MS_APHS_A_1 => ("AC current L1", "A", 100),
+        lri::GRID_MS_APHS_B | lri::GRID_MS_APHS_B_1 => ("AC current L2", "A", 100),
+        lri::GRID_MS_APHS_C | lri::GRID_MS_APHS_C_1 => ("AC current L3", "A", 100),
+        lri::GRID_MS_HZ => ("Grid frequency", "Hz", 100),
+        lri::DC_MS_WATT => ("DC power", "W", 1),
+        lri::DC_MS_VOL => ("DC voltage", "V", 100),
+        lri::DC_MS_AMP => ("DC current", "A", 100),
+        lri::METERING_TOT_WH_OUT => ("Total yield", "Wh", 1),
+        lri::METERING_DY_WH_OUT => ("Daily yield", "Wh", 1),
+        lri::METERING_TOT_OP_TMS => ("Operating time", "s", 1),
+        lri::METERING_TOT_FEED_TMS => ("Feed-in time", "s", 1),
+        lri::METERING_GRID_MS_TOT_W_OUT => ("Grid export power", "W", 1),
+        lri::METERING_GRID_MS_TOT_W_IN => ("Grid import power", "W", 1),
+        lri::METERING_CSMP_TOT_WH_IN => ("Total consumption", "Wh", 1),
+        lri::METERING_CSMP_TOT_W_IN => ("Consumption power", "W", 1),
+        lri::COOLSYS_TMP_NOM => ("Inverter temperature", "°C", 100),
+        lri::BAT_CHA_STT => ("Battery charge", "%", 1),
+        lri::BAT_VOL => ("Battery voltage", "V", 100),
+        lri::BAT_AMP => ("Battery current", "A", 1000),
+        lri::BAT_TMP_VAL => ("Battery temperature", "°C", 10),
+        lri::BAT_DIAG_CAPAC_THRP_CNT => ("Battery cycles", "", 1),
+        lri::BAT_DIAG_TOT_AH_IN => ("Battery charge total", "Ah", 1),
+        lri::BAT_DIAG_TOT_AH_OUT => ("Battery discharge total", "Ah", 1),
+        lri::NAMEPLATE_LOCATION => ("Device name", "", 1),
+        lri::NAMEPLATE_PKG_REV => ("Firmware version", "", 1),
+        lri::NAMEPLATE_MODEL => ("Device model", "", 1),
+        lri::NAMEPLATE_MAIN_MODEL => ("Device class", "", 1),
+        lri::OPERATION_HEALTH => ("Device status", "", 1),
+        lri::OPERATION_GRI_SW_STT => ("Grid relay status", "", 1),
+        _ => ("Register", "", 1),
+    };
+    let value = match (record.len(), (code >> 24) as u8) {
+        (16, _) => {
+            let raw = get_longlong(record, 8);
+            (raw != NAN_S64 && raw as u64 != NAN_U64).then(|| raw.to_string())
+        }
+        (_, _) if code_lri == lri::NAMEPLATE_PKG_REV => {
+            Some(InverterData::version_to_string(get_ulong(record, 24)))
+        }
+        (_, DT_STRING) => string_value(record).filter(|text| !text.is_empty()),
+        (_, DT_STATUS) => attribute(record).map(|tag| {
+            let label = crate::smadata2::tags::desc_or(tag, "");
+            if label.is_empty() {
+                tag.to_string()
+            } else {
+                format!("{label} ({tag})")
+            }
+        }),
+        _ => {
+            let raw = get_long(record, 16);
+            (raw != NAN_S32 && raw as u32 != NAN_U32).then(|| {
+                if scale == 1 {
+                    raw.to_string()
+                } else {
+                    (f64::from(raw) / f64::from(scale)).to_string()
+                }
+            })
+        }
+    }?;
+    let channel = if channel == 0 {
+        String::new()
+    } else {
+        format!(" / {channel}")
+    };
+    let unit = if unit.is_empty() {
+        String::new()
+    } else {
+        format!(" {unit}")
+    };
+    Some(format!(
+        "{label} (0x{code_lri:08X}{channel}) = {value}{unit}"
+    ))
 }
 
 fn decode_record(rec: &[u8], recordsize: usize, inv: &mut InverterData) {
@@ -232,6 +327,21 @@ fn decode_record(rec: &[u8], recordsize: usize, inv: &mut InverterData) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_readings_scale_units_and_preserve_zero() {
+        let mut record = [0_u8; 28];
+        record[..4].copy_from_slice(&(lri::DC_MS_VOL | 2).to_le_bytes());
+        record[16..20].copy_from_slice(&23_012i32.to_le_bytes());
+        assert_eq!(
+            format_reading(&record).as_deref(),
+            Some("DC voltage (0x00451F00 / 2) = 230.12 V"),
+        );
+        record[16..20].copy_from_slice(&0i32.to_le_bytes());
+        assert!(format_reading(&record).unwrap().ends_with("= 0 V"));
+        record[16..20].copy_from_slice(&NAN_S32.to_le_bytes());
+        assert!(format_reading(&record).is_none());
+    }
 
     #[test]
     fn live_power_distinguishes_sma_sentinel_from_zero() {

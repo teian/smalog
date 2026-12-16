@@ -400,6 +400,7 @@ async fn canonical_tables_have_the_specified_columns() {
                 "daily_energy_wh",
                 "is_complete",
                 "updated_at",
+                "archive_backfilled",
             ],
         ),
         (

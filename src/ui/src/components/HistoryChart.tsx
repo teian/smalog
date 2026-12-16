@@ -76,22 +76,22 @@ export function HistoryChart({
   range,
   serial,
   inverterName,
+  period,
+  onPeriodChange,
+  hiddenSeries,
+  onHiddenSeriesChange,
 }: {
   range: Range;
   serial: number | null;
   inverterName: string;
+  period: string | null;
+  onPeriodChange: (period: string | null) => void;
+  hiddenSeries: string[];
+  onHiddenSeriesChange: (keys: string[]) => void;
 }) {
   const { locale, t } = useI18n();
   const [history, setHistory] = useState<History | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [day, setDay] = useState<string | null>(null);
-  const [today, setToday] = useState<string | null>(null);
-  const [week, setWeek] = useState<string | null>(null);
-  const [currentWeek, setCurrentWeek] = useState<string | null>(null);
-  const [month, setMonth] = useState<string | null>(null);
-  const [currentMonth, setCurrentMonth] = useState<string | null>(null);
-  const [year, setYear] = useState<string | null>(null);
-  const [currentYear, setCurrentYear] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
   // The chart animates when it first appears. A periodic refresh replaces the
   // data of a chart that is already on screen, and replaying the animation
@@ -104,23 +104,13 @@ export function HistoryChart({
 
   useEffect(() => {
     let cancelled = false;
-    const query = [range, serial ?? "all", day, week, month, year].join("|");
+    const query = [range, serial ?? "all", period].join("|");
     const sameChart = shownQuery.current === query;
     if (!sameChart) {
       setHistory(null);
       setAnimate(true);
     }
     setError(null);
-    const period =
-      range === "day"
-        ? day
-        : range === "week"
-          ? week
-          : range === "month"
-            ? month
-            : range === "year"
-              ? year
-              : null;
     fetchHistory(range, serial, false, period)
       .then((data) => {
         if (cancelled) return;
@@ -129,36 +119,13 @@ export function HistoryChart({
         if (sameChart) {
           setAnimate(false);
         }
-        if (range === "day" && data.date && day === null) {
-          setDay(data.date);
-        }
-        if (range === "day" && data.today) {
-          setToday(data.today);
-        }
-        if (range === "week" && data.weekStart && week === null) {
-          setWeek(data.weekStart);
-        }
-        if (range === "week" && data.currentWeekStart) {
-          setCurrentWeek(data.currentWeekStart);
-        }
-        if (range === "month" && data.month && month === null) {
-          setMonth(data.month);
-        }
-        if (range === "month" && data.currentMonth) {
-          setCurrentMonth(data.currentMonth);
-        }
-        if (range === "year" && data.year && year === null) {
-          setYear(data.year);
-        }
-        if (range === "year" && data.currentYear) {
-          setCurrentYear(data.currentYear);
-        }
+
       })
       .catch((e: unknown) => !cancelled && setError(String(e)));
     return () => {
       cancelled = true;
     };
-  }, [range, serial, day, week, month, year, refresh]);
+  }, [range, serial, period, refresh]);
 
   // Today's curve is the live view and follows new poll data.
   useEffect(() => {
@@ -168,7 +135,9 @@ export function HistoryChart({
   }, [range, history?.live]);
 
   const isDay = range === "day";
-  const live = isDay && day !== null && day === today;
+  const { date: day, today, weekStart: week, currentWeekStart: currentWeek,
+    month, currentMonth, year, currentYear } = history ?? {};
+  const live = isDay && history?.live === true;
 
   let chart: ReactNode;
   if (error && !history) {
@@ -199,6 +168,8 @@ export function HistoryChart({
           history={history}
           allInverters={serial === null}
           animate={animate}
+          hiddenKeys={hiddenSeries}
+          onHiddenKeysChange={onHiddenSeriesChange}
         />
       );
     } else if (range === "week") {
@@ -290,27 +261,27 @@ export function HistoryChart({
         </div>
       )}
       {isDay && day && today && (
-        <DayNavigator day={day} today={today} live={live} onChange={setDay} />
+        <DayNavigator day={day} today={today} live={live} onChange={(value) => onPeriodChange(value === today ? null : value)} />
       )}
       {range === "week" && week && currentWeek && (
         <WeekNavigator
           weekStart={week}
           currentWeekStart={currentWeek}
-          onChange={setWeek}
+          onChange={(value) => onPeriodChange(value === currentWeek ? null : value)}
         />
       )}
       {range === "month" && month && currentMonth && (
         <MonthNavigator
           month={month}
           currentMonth={currentMonth}
-          onChange={setMonth}
+          onChange={(value) => onPeriodChange(value === currentMonth ? null : value)}
         />
       )}
       {range === "year" && year && currentYear && (
         <YearNavigator
           year={year}
           currentYear={currentYear}
-          onChange={setYear}
+          onChange={(value) => onPeriodChange(value === currentYear ? null : value)}
         />
       )}
       {isDay &&
@@ -335,12 +306,16 @@ function DayHistoryChart({
   history,
   allInverters,
   animate,
+  hiddenKeys,
+  onHiddenKeysChange,
 }: {
   history: History;
   allInverters: boolean;
   /// False once the chart is on screen and only its data is being replaced,
   /// so a refresh does not replay the entry animation.
   animate: boolean;
+  hiddenKeys: string[];
+  onHiddenKeysChange: (keys: string[]) => void;
 }) {
   const { locale, t } = useI18n();
   const availableSeries = useMemo(
@@ -351,12 +326,7 @@ function DayHistoryChart({
     if (!allInverters) return availableSeries;
     return aggregateHistorySeries(availableSeries);
   }, [allInverters, availableSeries]);
-  const seriesSignature = series.map(({ key }) => key).join("|");
-  const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    setHiddenSeries(new Set());
-  }, [seriesSignature]);
+  const hiddenSeries = useMemo(() => new Set(hiddenKeys), [hiddenKeys]);
 
   const config = useMemo(
     () => ({
@@ -390,15 +360,9 @@ function DayHistoryChart({
     calculateDaySummary(history);
 
   const toggleSeries = (key: string) => {
-    setHiddenSeries((current) => {
-      const next = new Set(current);
-      if (next.has(key)) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
-      return next;
-    });
+    const next = new Set(hiddenSeries);
+    if (!next.delete(key)) next.add(key);
+    onHiddenKeysChange([...next]);
   };
 
   return (

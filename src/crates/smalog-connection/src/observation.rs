@@ -283,7 +283,7 @@ fn daily_yields(value: &InverterData) -> Vec<MonthYieldSample> {
         .enumerate()
         .filter(|(_, record)| record.datetime != 0)
         .map(|(slot, record)| MonthYieldSample {
-            slot: slot as u8,
+            slot: u8::try_from(slot).unwrap_or(u8::MAX),
             measured_at: UnixSeconds::new(record.datetime),
             total_energy: WattHours::new(record.total_wh),
             daily_energy: WattHours::new(record.day_wh),

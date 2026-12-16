@@ -13,7 +13,7 @@
 //! in [`crate::applog::LogBuffer`], in memory: see that module for why.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -84,6 +84,7 @@ impl Shutdown {
 
 /// Bounded hand-off between the recording sites and the writer task.
 pub struct WriteQueue {
+    poll_started_at_ms: AtomicI64,
     state: Mutex<QueueState>,
     capacity: usize,
     dropped: AtomicU64,
@@ -91,9 +92,16 @@ pub struct WriteQueue {
 }
 
 impl WriteQueue {
+    /// Stamp transmissions from all collectors in the current service poll.
+    pub(crate) fn begin_poll(&self, started_at_ms: i64) {
+        self.poll_started_at_ms
+            .store(started_at_ms, Ordering::Relaxed);
+    }
+
     /// A queue holding at most `capacity` unwritten records.
     pub fn new(capacity: usize) -> Arc<WriteQueue> {
         Arc::new(WriteQueue {
+            poll_started_at_ms: AtomicI64::new(0),
             state: Mutex::new(QueueState::default()),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
@@ -172,8 +180,10 @@ impl CollectorSink {
 impl TransmissionSink for CollectorSink {
     fn record(&self, mut transmission: PollTransmission) {
         transmission.target = Some(self.target.clone());
-        self.queue
-            .push_transmission(transmission_row(&transmission));
+        let mut row = transmission_row(&transmission);
+        let poll_started_at = self.queue.poll_started_at_ms.load(Ordering::Relaxed);
+        row.poll_started_at_ms = (poll_started_at != 0).then_some(poll_started_at);
+        self.queue.push_transmission(row);
     }
 }
 
@@ -199,6 +209,7 @@ fn transmission_row(transmission: &PollTransmission) -> TransmissionRow {
         .collect();
     TransmissionRow {
         occurred_at_ms: transmission.started_at_ms,
+        poll_started_at_ms: None,
         target: transmission
             .target
             .as_deref()
@@ -215,6 +226,7 @@ fn transmission_row(transmission: &PollTransmission) -> TransmissionRow {
         outcome: transmission.outcome.as_str().to_owned(),
         error: transmission.error.clone(),
         detail: transmission.detail.clone(),
+        readings: transmission.readings.clone(),
         devices,
     }
 }
@@ -389,6 +401,7 @@ mod tests {
     fn transmission(target: &str) -> TransmissionRow {
         TransmissionRow {
             occurred_at_ms: 1,
+            poll_started_at_ms: None,
             target: target.to_owned(),
             transport: "ethernet".to_owned(),
             protocol: "sma_data_2_plus".to_owned(),
@@ -401,6 +414,7 @@ mod tests {
             outcome: "ok".to_owned(),
             error: None,
             detail: None,
+            readings: Vec::new(),
             devices: Vec::new(),
         }
     }

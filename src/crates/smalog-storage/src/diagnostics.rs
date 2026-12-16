@@ -69,6 +69,8 @@ pub struct TransmissionDeviceRow {
 pub struct TransmissionRow {
     /// Unix epoch milliseconds; when the exchange started.
     pub occurred_at_ms: i64,
+    /// Start of the service poll shared by all collectors.
+    pub poll_started_at_ms: Option<i64>,
     /// Collector endpoint label.
     pub target: String,
     /// Transport name.
@@ -93,6 +95,8 @@ pub struct TransmissionRow {
     pub error: Option<String>,
     /// Note for a successful exchange, such as a clock-sync skip reason.
     pub detail: Option<String>,
+    /// Decoded values from this exchange, when recorded.
+    pub readings: Vec<String>,
     /// Per-serial detail.
     pub devices: Vec<TransmissionDeviceRow>,
 }
@@ -103,6 +107,8 @@ const PAYLOAD_ROWS: usize = 64;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct TransmissionPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    poll_started_at_ms: Option<i64>,
     transport: String,
     protocol: String,
     request_kind: String,
@@ -111,11 +117,14 @@ struct TransmissionPayload {
     last_lri: Option<i64>,
     error: Option<String>,
     detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    readings: Vec<String>,
 }
 
 impl TransmissionPayload {
     fn from_row(row: &TransmissionRow) -> Self {
         Self {
+            poll_started_at_ms: row.poll_started_at_ms,
             transport: row.transport.clone(),
             protocol: row.protocol.clone(),
             request_kind: row.request_kind.clone(),
@@ -124,10 +133,12 @@ impl TransmissionPayload {
             last_lri: row.last_lri,
             error: row.error.clone(),
             detail: row.detail.clone(),
+            readings: row.readings.clone(),
         }
     }
 
     fn restore(&self, row: &mut TransmissionRow) {
+        row.poll_started_at_ms = self.poll_started_at_ms;
         row.transport.clone_from(&self.transport);
         row.protocol.clone_from(&self.protocol);
         row.request_kind.clone_from(&self.request_kind);
@@ -136,6 +147,7 @@ impl TransmissionPayload {
         row.last_lri = self.last_lri;
         row.error.clone_from(&self.error);
         row.detail.clone_from(&self.detail);
+        row.readings.clone_from(&self.readings);
     }
 }
 
@@ -308,6 +320,7 @@ impl Db {
                     sequence: row.get::<i64, _>("transmission_id"),
                     row: TransmissionRow {
                         occurred_at_ms: row.get("occurred_at"),
+                        poll_started_at_ms: None,
                         target: row.get("target"),
                         transport: row.get("transport"),
                         protocol: row.get("protocol"),
@@ -320,6 +333,7 @@ impl Db {
                         outcome: row.get("outcome"),
                         error: row.get("error"),
                         detail: row.get("detail"),
+                        readings: Vec::new(),
                         devices: Vec::new(),
                     },
                 };

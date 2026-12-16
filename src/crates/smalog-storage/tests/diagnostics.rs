@@ -51,6 +51,7 @@ async fn diagnostics_db() -> (tempfile::TempDir, Db) {
 fn transmission(occurred_at_ms: i64, target: &str, outcome: &str) -> TransmissionRow {
     TransmissionRow {
         occurred_at_ms,
+        poll_started_at_ms: None,
         target: target.to_owned(),
         transport: "ethernet".to_owned(),
         protocol: "sma_data_2_plus".to_owned(),
@@ -63,6 +64,7 @@ fn transmission(occurred_at_ms: i64, target: &str, outcome: &str) -> Transmissio
         outcome: outcome.to_owned(),
         error: (outcome == "failed").then(|| "timeout".to_owned()),
         detail: None,
+        readings: Vec::new(),
         devices: vec![
             TransmissionDeviceRow {
                 serial_number: 11,

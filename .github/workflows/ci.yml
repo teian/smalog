@@ -233,8 +233,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          # Rewritten per release so the packaged changelog names the version
-          # being built rather than whatever was committed.
+          # Use the committed notes when they already match the package.
           #
           # The version is the crate's, not the tag's: cargo-deb takes the
           # package version from Cargo.toml, and a changelog naming anything
@@ -244,6 +243,9 @@ jobs:
             cargo metadata --format-version 1 --no-deps \
               | jq -r '.packages[] | select(.name == "smalog") | .version'
           )"
+          if [[ "$(head -n 1 packaging/changelog.Debian)" == "smalog ($version-1) "* ]]; then
+            exit 0
+          fi
           {
             printf 'smalog (%s-1) unstable; urgency=medium\n\n' "$version"
             printf '  * Release %s.\n' "$RELEASE_TAG"

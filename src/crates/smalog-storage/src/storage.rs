@@ -62,6 +62,7 @@ pub struct DiagnosticSample {
     pub serial: u32,
     pub mppts: Vec<DiagnosticMppt>,
     pub pac: i32,
+    pub energy_today_wh: Option<i64>,
     pub iac: f64,
     pub uac: f64,
     pub frequency: f64,
@@ -313,6 +314,23 @@ macro_rules! recompute_daily_yield_body {
         let end = $end;
         let now = $now;
         let mut tx = $pool.begin().await?;
+        let imported: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT total_energy_wh,daily_energy_wh FROM inverter_daily_yields
+             WHERE inverter_id=$1 AND yield_date=$2 AND archive_backfilled=1",
+        )
+        .bind(inverter_id)
+        .bind($date_bind)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((total_energy_wh, daily_energy_wh)) = imported {
+            return Ok(DailyYieldRebuild {
+                date,
+                status: DailyYieldStatus::Rebuilt,
+                total_energy_wh,
+                daily_energy_wh,
+            });
+        }
+
         let baseline: Option<i64> = sqlx::query_scalar(
             "SELECT total_energy_wh FROM inverter_energy_samples
              WHERE inverter_id=$1 AND measured_at < $2 AND total_energy_wh IS NOT NULL
@@ -337,7 +355,7 @@ macro_rules! recompute_daily_yield_body {
         let Some(total_energy_wh) = total_energy_wh else {
             sqlx::query(
                 "DELETE FROM inverter_daily_yields
-                 WHERE inverter_id=$1 AND yield_date=$2",
+                 WHERE inverter_id=$1 AND yield_date=$2 AND archive_backfilled=0",
             )
             .bind(inverter_id)
             .bind($date_bind)
@@ -354,7 +372,7 @@ macro_rules! recompute_daily_yield_body {
         let Some(baseline) = baseline else {
             sqlx::query(
                 "DELETE FROM inverter_daily_yields
-                 WHERE inverter_id=$1 AND yield_date=$2",
+                 WHERE inverter_id=$1 AND yield_date=$2 AND archive_backfilled=0",
             )
             .bind(inverter_id)
             .bind($date_bind)
@@ -383,7 +401,8 @@ macro_rules! recompute_daily_yield_body {
               total_energy_wh=EXCLUDED.total_energy_wh,
               daily_energy_wh=EXCLUDED.daily_energy_wh,
               is_complete=EXCLUDED.is_complete,
-              updated_at=EXCLUDED.updated_at",
+              updated_at=EXCLUDED.updated_at
+             WHERE inverter_daily_yields.archive_backfilled=0",
         )
         .bind(inverter_id)
         .bind($date_bind)
@@ -452,6 +471,9 @@ fn canonical_text(value: &str) -> Result<&str> {
     CanonicalText::new(value)?;
     Ok(value)
 }
+
+mod archive_backfill;
+pub use archive_backfill::{ArchiveImport, ArchiveValues};
 
 impl Db {
     pub async fn connect(url: &str, tz: Tz) -> Result<Db> {
@@ -818,6 +840,16 @@ impl Db {
         serial: Option<u32>,
     ) -> Result<Vec<(i64, u32, i64)>> {
         self.energy_sample_rows(start, end, serial, "power_w").await
+    }
+
+    pub async fn day_energy_counters(
+        &self,
+        start: i64,
+        end: i64,
+        serial: Option<u32>,
+    ) -> Result<Vec<(i64, u32, i64)>> {
+        self.energy_sample_rows(start, end, serial, "total_energy_wh")
+            .await
     }
 
     pub async fn day_metrics(
@@ -1417,7 +1449,8 @@ impl Db {
                      ON CONFLICT (inverter_id,yield_date) DO UPDATE SET
                       total_energy_wh=COALESCE(EXCLUDED.total_energy_wh,inverter_daily_yields.total_energy_wh),
                       daily_energy_wh=COALESCE(EXCLUDED.daily_energy_wh,inverter_daily_yields.daily_energy_wh),
-                      updated_at=EXCLUDED.updated_at",
+                      updated_at=EXCLUDED.updated_at
+                      WHERE inverter_daily_yields.archive_backfilled=0",
                 )
                 .bind(inverter_id)
                 .bind(date.to_string())
@@ -1435,7 +1468,8 @@ impl Db {
                      ON CONFLICT (inverter_id,yield_date) DO UPDATE SET
                       total_energy_wh=COALESCE(EXCLUDED.total_energy_wh,inverter_daily_yields.total_energy_wh),
                       daily_energy_wh=COALESCE(EXCLUDED.daily_energy_wh,inverter_daily_yields.daily_energy_wh),
-                      updated_at=EXCLUDED.updated_at",
+                      updated_at=EXCLUDED.updated_at
+                      WHERE inverter_daily_yields.archive_backfilled=0",
                 )
                 .bind(inverter_id)
                 .bind(date)
@@ -1462,9 +1496,9 @@ impl Db {
             ""
         };
         let sql = format!(
-            "SELECT s.measured_at,i.serial_number,COALESCE(s.{column},0)
+            "SELECT s.measured_at,i.serial_number,CAST(s.{column} AS BIGINT)
              FROM inverter_energy_samples s JOIN inverters i USING (inverter_id)
-             WHERE s.measured_at >= $1 AND s.measured_at < $2{filter}
+             WHERE s.measured_at >= $1 AND s.measured_at < $2 AND s.{column} IS NOT NULL{filter}
              ORDER BY s.measured_at,i.serial_number"
         );
         with_pool!(self, |pool| {
@@ -1520,7 +1554,8 @@ impl Db {
                     m.ac_current_l1_ma,m.ac_current_l2_ma,m.ac_current_l3_ma,
                     m.ac_voltage_l1_mv,m.ac_voltage_l2_mv,m.ac_voltage_l3_mv,
                     m.grid_frequency_mhz,m.bluetooth_signal_permille,m.device_status_code,
-                    CAST(p.tracker_number AS INTEGER),p.dc_power_w,p.dc_current_ma,p.dc_voltage_mv
+                    CAST(p.tracker_number AS INTEGER),p.dc_power_w,p.dc_current_ma,p.dc_voltage_mv,
+                    m.energy_today_wh
              FROM inverters i
              {parent_join}
              LEFT JOIN mppt_measurements p USING (measurement_id)
@@ -1936,6 +1971,7 @@ where
         let measurement_id: i64 = row.try_get(0)?;
         let timestamp: i64 = row.try_get(1)?;
         let serial = row.try_get::<i64, _>(2)? as u32;
+        let energy_today_wh = row.try_get(19)?;
         let sample = samples.entry(measurement_id).or_insert_with(|| {
             let phase_sum = |indexes: [usize; 3]| {
                 indexes
@@ -1960,6 +1996,7 @@ where
                     serial,
                     mppts: Vec::new(),
                     pac: phase_sum([3, 4, 5]),
+                    energy_today_wh,
                     iac: phase_sum([6, 7, 8]) as f64 / 1000.0,
                     uac: first_voltage as f64 / 1000.0,
                     frequency: row

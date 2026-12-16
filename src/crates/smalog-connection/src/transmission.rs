@@ -12,8 +12,7 @@
 //! transmission is a mapping step performed by the application at its own
 //! boundary.
 //!
-//! Nothing here carries frame payloads. Only metadata about an exchange is
-//! recorded — never the bytes that were sent or received.
+//! Only exchange metadata and decoded values are recorded. Frame bytes are not retained.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -118,7 +117,7 @@ impl TransmissionOutcome {
 
 /// One recorded exchange with the inverters behind a collector.
 ///
-/// Carries metadata only — never frame payloads. See the module header for
+/// Carries metadata and decoded readings, without frame payloads. See the module header for
 /// why this type is not part of the canonical observation model.
 #[derive(Debug, Clone)]
 pub struct PollTransmission {
@@ -156,6 +155,8 @@ pub struct PollTransmission {
     /// Extra note for a successful exchange, such as why a clock sync was
     /// skipped. Never used to carry a failure reason.
     pub detail: Option<String>,
+    /// Decoded readings for this response, with bounded archive previews.
+    pub readings: Vec<String>,
 }
 
 impl PollTransmission {
@@ -186,6 +187,7 @@ impl PollTransmission {
             outcome,
             error: None,
             detail: None,
+            readings: Vec::new(),
         }
     }
 }

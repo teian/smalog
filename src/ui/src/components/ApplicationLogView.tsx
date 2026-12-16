@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
+import { LOG_LEVELS } from "@/lib/dashboardRoute";
 import type { LogLevel, LogRecord } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -10,9 +11,6 @@ import {
   RingStatus,
   type RingView,
 } from "@/components/SystemView";
-
-/** Most severe first, matching the endpoint's "this level or worse". */
-const LEVELS: LogLevel[] = ["error", "warn", "info", "debug", "trace"];
 
 const LEVEL_LABEL = {
   error: "levelError",
@@ -35,17 +33,20 @@ export function ApplicationLogView({
   view,
   level,
   onLevelChange,
+  search,
+  onSearchChange,
   paused,
   onTogglePause,
 }: {
   view: RingView<LogRecord>;
   level: LogLevel | "";
   onLevelChange: (value: LogLevel | "") => void;
+  search: string;
+  onSearchChange: (search: string) => void;
   paused: boolean;
   onTogglePause: () => void;
 }) {
   const { t, language } = useI18n();
-  const [search, setSearch] = useState("");
 
   const rows = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -74,7 +75,7 @@ export function ApplicationLogView({
           onChange={(event) => onLevelChange(event.target.value as LogLevel | "")}
         >
           <option value="">{t("allLevels")}</option>
-          {LEVELS.map((value) => (
+          {LOG_LEVELS.map((value) => (
             <option key={value} value={value}>
               {t(LEVEL_LABEL[value])}
             </option>
@@ -89,7 +90,7 @@ export function ApplicationLogView({
           className="min-h-9 w-full rounded-md border bg-background px-2 py-1 text-sm sm:w-56"
           placeholder={t("filterPlaceholder")}
           value={search}
-          onChange={(event) => setSearch(event.target.value)}
+          onChange={(event) => onSearchChange(event.target.value)}
         />
         <PauseButton paused={paused} onToggle={onTogglePause} />
       </div>

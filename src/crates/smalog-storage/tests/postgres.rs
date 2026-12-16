@@ -1420,6 +1420,7 @@ async fn postgres_latest_reads_use_one_bounded_index_lookup_per_inverter() {
 fn diagnostic_transmission(occurred_at_ms: i64, target: &str, outcome: &str) -> TransmissionRow {
     TransmissionRow {
         occurred_at_ms,
+        poll_started_at_ms: None,
         target: target.to_owned(),
         transport: "ethernet".to_owned(),
         protocol: "sma_data_2_plus".to_owned(),
@@ -1432,6 +1433,7 @@ fn diagnostic_transmission(occurred_at_ms: i64, target: &str, outcome: &str) -> 
         outcome: outcome.to_owned(),
         error: (outcome == "failed").then(|| "timeout".to_owned()),
         detail: None,
+        readings: Vec::new(),
         devices: vec![TransmissionDeviceRow {
             serial_number: 11,
             frame_count: 2,
@@ -1459,7 +1461,10 @@ async fn postgres_transmission_ring_writes_reads_and_prunes() {
     db.write_transmissions(&[
         diagnostic_transmission(now - 50 * hour_ms, "eth", "ok"),
         diagnostic_transmission(now - 1, "eth", "failed"),
-        diagnostic_transmission(now, "bt", "ok"),
+        TransmissionRow {
+            poll_started_at_ms: Some(now - 5_000),
+            ..diagnostic_transmission(now, "bt", "ok")
+        },
     ])
     .await
     .unwrap();
@@ -1473,6 +1478,7 @@ async fn postgres_transmission_ring_writes_reads_and_prunes() {
         .unwrap();
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0].row.target, "bt");
+    assert_eq!(entries[0].row.poll_started_at_ms, Some(now - 5_000));
     assert_eq!(entries[0].row.devices.len(), 1);
     assert_eq!(entries[0].row.devices[0].frame_count, 2);
 

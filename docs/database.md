@@ -98,7 +98,7 @@ all observed MPPT children, and optional battery child atomically.
 | Table | Key and relationships | Contents |
 |---|---|---|
 | `inverter_energy_samples` | PK `(inverter_id, measured_at)`; inverter delete restricted | Raw archive cumulative energy and instantaneous power. |
-| `inverter_daily_yields` | PK `(inverter_id, yield_date)`; inverter delete restricted | Authoritative daily and cumulative energy, completeness flag, update time. |
+| `inverter_daily_yields` | PK `(inverter_id, yield_date)`; inverter delete restricted | Daily and cumulative energy, completeness flag, update time, and an archive-backfill marker that protects imported totals from automatic rollups. |
 | `inverter_events` | PK `(inverter_id, device_event_id)`; inverter delete restricted | Event time/code and canonical UTF-8 type/category/group/tag/old/new/user text. |
 | `site_consumption_measurements` | PK `measured_at` | Site consumption energy and power, when consumption polling is enabled. |
 

@@ -16,6 +16,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
 use smalog::applog::{CaptureLayer, LogBuffer};
+use smalog::archive_backfill::{ArchiveKind, Outcome, Plan, Progress};
 use smalog::config::{Config, InverterConfig, LogFormat};
 use smalog::diagnostics::WriteQueue;
 use smalog::migrate::{self, MigrateOptions, MigrationMode, PvOutputStateMode};
@@ -58,6 +59,24 @@ enum Command {
     },
     /// Validate the configuration file and exit.
     CheckConfig,
+    /// Recover missing energy archive data from configured inverters.
+    BackfillArchive {
+        /// Inclusive first completed local date.
+        #[arg(long)]
+        from: NaiveDate,
+        /// Inclusive last completed local date.
+        #[arg(long)]
+        to: NaiveDate,
+        /// Exact inverter name from the configuration.
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        inverter: Option<String>,
+        /// Query all configured inverters.
+        #[arg(long)]
+        all: bool,
+        /// Write missing records. The default previews the import.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Rebuild canonical daily yields for one inverter and a half-open local-date range.
     RebuildDailyYields {
         /// Inverter serial number.
@@ -219,6 +238,20 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::BackfillArchive {
+            from,
+            to,
+            inverter,
+            apply,
+            ..
+        } => match run_archive_backfill(&cli.config, from, to, inverter.as_deref(), apply).await {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("archive backfill failed: {error}");
+                ExitCode::FAILURE
+            }
+        },
         Command::TestBluetooth { all, capture } => {
             test_bluetooth(&cli.config, all, capture.as_deref()).await
         }
@@ -437,6 +470,61 @@ async fn rebuild_daily_yields(
             ExitCode::FAILURE
         }
     }
+}
+
+async fn run_archive_backfill(
+    path: &std::path::Path,
+    from: NaiveDate,
+    to: NaiveDate,
+    inverter: Option<&str>,
+    apply: bool,
+) -> smalog::Result<bool> {
+    let config = Config::load(path)?;
+    let timezone = config.timezone()?;
+    let plan = Plan::new(&config, from, to, inverter, apply)?;
+    init_logging(Some(&config), None);
+    let db = if apply {
+        Db::connect(&config.database.url, timezone).await?
+    } else {
+        Db::open_archive_preview(&config.database.url, timezone).await?
+    };
+    println!(
+        "{} {from} through {to} ({timezone})",
+        if apply { "Importing" } else { "Previewing" }
+    );
+    Ok(plan
+        .run(&db, |event| {
+            let Progress::Finished(report) = event else {
+                return;
+            };
+            let kind = match report.window.kind {
+                ArchiveKind::Connection => "connection",
+                ArchiveKind::FiveMinute => "5-minute",
+                ArchiveKind::DailyYield => "daily yield",
+            };
+            print!(
+                "{} · {kind} {}",
+                report.window.inverter, report.window.period
+            );
+            match report.outcome {
+                Outcome::AlreadyComplete => print!(": already complete"),
+                Outcome::OutsideHorizon => print!(": outside the request horizon"),
+                Outcome::Failed => print!(": {}", report.error.as_deref().unwrap_or("failed")),
+                Outcome::Empty => print!(": no usable archive records"),
+                Outcome::Complete => print!(
+                    ": {} {}, matched {}, conflicts {}",
+                    if apply { "inserted" } else { "would insert" },
+                    report.inserted,
+                    report.matched,
+                    report.conflicts
+                ),
+            }
+            if let Some(missing) = report.missing {
+                print!("; still absent {missing}");
+            }
+            println!();
+        })
+        .await)
 }
 
 async fn test_bluetooth(

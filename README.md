@@ -635,6 +635,36 @@ All take `--config <path>` (default `/etc/smalog/config.toml`).
   `site_consumption_measurements` from the inverter's consumer-power LRIs
   (`poll_consumption`). Needs an SMA consumption meter.
 
+## Recover missing inverter history
+
+Open **System → Archive backfill** in the dashboard and select the inverters
+and dates. Start a preview to inspect coverage, or import missing values
+directly. The tab follows one active job and shows the latest report after a
+page reload. The service keeps that report in memory until a new job or a
+restart. Scheduled polling skips cycles while a job is using the inverter
+connections. Give dashboard access only to operators who may start imports.
+
+For CLI use, run the command on the SMAlog host while the inverter is reachable. For
+Bluetooth, use a maintenance window with exclusive access to the adapter.
+Dates are inclusive completed days in the configured plant time zone.
+
+```sh
+smalog --config /etc/smalog/config.toml backfill-archive \
+  --inverter "Roof east" --from 2026-04-01 --to 2026-04-05
+```
+
+The default preview reads device archives and existing database coverage.
+Use the exact configured inverter name or `--all`. Add `--apply` to fill
+gaps. Run SMAlog once to initialize a new database before previewing it.
+
+SMAlog requests five-minute production history for up to 63 completed days,
+then requests daily totals by month. Each device determines the available
+coverage. Unreported intervals, including overnight gaps, remain absent.
+The report lists matching and conflicting records and the gaps that remain.
+Completed writes survive an interruption. Repeat the command with the same
+range to retry missing records. Imported production history appears in the
+existing energy views.
+
 ## Relationship to SBFspot
 
 smalog is inspired by [SBFspot](https://github.com/SBFspot/SBFspot), but is

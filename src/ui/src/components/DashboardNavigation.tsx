@@ -6,7 +6,8 @@ import {
   Terminal,
   type LucideIcon,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import type { MouseEvent } from "react";
+import { buttonVariants } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -36,10 +37,12 @@ const ITEMS: Array<{
 
 export function DashboardNavigation({
   active,
-  onChange,
+  hrefFor,
+  onNavigate,
 }: {
   active: DashboardSection;
-  onChange: (section: DashboardSection) => void;
+  hrefFor: (section: DashboardSection) => string;
+  onNavigate: (event: MouseEvent<HTMLAnchorElement>, section: DashboardSection) => void;
 }) {
   const { t } = useI18n();
 
@@ -47,20 +50,20 @@ export function DashboardNavigation({
     <nav aria-label={t("dataNavigation")}>
       <div className="grid grid-cols-2 gap-2 lg:flex lg:flex-col">
         {ITEMS.map(({ id, label, icon: Icon }) => (
-          <Button
+          <a
             key={id}
-            type="button"
-            variant={active === id ? "default" : "ghost"}
+            href={hrefFor(id)}
             aria-current={active === id ? "page" : undefined}
-            onClick={() => onChange(id)}
+            onClick={(event) => onNavigate(event, id)}
             className={cn(
+              buttonVariants({ variant: active === id ? "default" : "ghost" }),
               "h-auto min-h-12 justify-start whitespace-normal px-3 py-2 text-left",
               active !== id && "text-muted-foreground",
             )}
           >
             <Icon data-icon="inline-start" aria-hidden="true" />
             <span>{t(label)}</span>
-          </Button>
+          </a>
         ))}
       </div>
     </nav>

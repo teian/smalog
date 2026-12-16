@@ -873,6 +873,7 @@ pub struct BluetoothParams {
 /// each poll cycle, mirroring SBFspot's one-shot session model.
 pub struct BluetoothConnection<S: BtSocket = PlatformSocket> {
     params: BluetoothParams,
+    only_configured_peer: bool,
     client: Option<BtClient<S>>,
     devices: Vec<BtDevice>,
 }
@@ -916,9 +917,16 @@ impl<S: BtSocket> BluetoothConnection<S> {
     pub fn new(params: BluetoothParams) -> Self {
         BluetoothConnection {
             params,
+            only_configured_peer: false,
             client: None,
             devices: Vec::new(),
         }
+    }
+
+    /// Limit login and requests to the configured inverter in an MIS network.
+    pub fn only_configured_peer(mut self) -> Self {
+        self.only_configured_peer = true;
+        self
     }
 }
 
@@ -963,11 +971,21 @@ impl<S: BtSocket> Connection for BluetoothConnection<S> {
         let local = self.params.local_adapter;
         let mis = self.params.mis_enabled;
         let capture = open_capture(self.params.capture.as_deref(), address);
-        let (client, devices) = tokio::task::block_in_place(|| -> Result<_> {
+        let (client, mut devices) = tokio::task::block_in_place(|| -> Result<_> {
             let mut client = BtClient::<S>::connect_with_capture(address, local, capture)?;
             let devices = client.init(mis)?;
             Ok((client, devices))
         })?;
+        if self.only_configured_peer {
+            let mut wire_address = address;
+            wire_address.reverse();
+            devices.retain(|device| device.bt_address == wire_address);
+            if devices.is_empty() {
+                return Err(Error::Protocol(
+                    "configured Bluetooth inverter not found".into(),
+                ));
+            }
+        }
         self.client = Some(client);
         self.devices = devices;
         Ok(())

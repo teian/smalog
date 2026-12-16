@@ -123,6 +123,7 @@ export interface InverterDiagnostics {
   model: string;
   firmware: string;
   status: string;
+  dailyEnergy: number | null;
   totalEnergy: number;
   operatingTime: number;
   feedInTime: number;
@@ -160,6 +161,8 @@ export interface TransmissionDevice {
 export interface Transmission {
   sequence: number;
   occurredAt: number;
+  roundStartedAt?: number;
+  roundEstimated?: boolean;
   target: string;
   transport: string;
   protocol: string;
@@ -173,6 +176,7 @@ export interface Transmission {
   error: string | null;
   detail: string | null;
   devices: TransmissionDevice[];
+  readings?: string[];
 }
 
 export type LogLevel = "error" | "warn" | "info" | "debug" | "trace";
@@ -290,4 +294,66 @@ export function fetchDiagnostics(
   if (date) params.set("date", date);
   if (serial != null) params.set("serial", String(serial));
   return getJson<Diagnostics>(`/api/diagnostics?${params.toString()}`);
+}
+
+export interface ArchiveRequest {
+  inverter: string | null;
+  from: string;
+  to: string;
+  apply: boolean;
+}
+
+export interface ArchiveWindow {
+  inverter: string;
+  serial: number | null;
+  kind: "connection" | "fiveMinute" | "dailyYield";
+  period: string;
+}
+
+export interface ArchiveReport {
+  window: ArchiveWindow;
+  outcome: "complete" | "alreadyComplete" | "empty" | "outsideHorizon" | "failed";
+  inserted: number;
+  matched: number;
+  conflicts: number;
+  missing: number | null;
+  error: string | null;
+}
+
+export interface ArchiveJob {
+  request: ArchiveRequest;
+  state: "queued" | "running" | "complete" | "failed";
+  startedAt: number | null;
+  finishedAt: number | null;
+  current: ArchiveWindow | null;
+  reports: ArchiveReport[];
+  error: string | null;
+}
+
+export interface ArchiveStatus {
+  latestCompletedDate: string;
+  timezone: string;
+  inverters: string[];
+  job: ArchiveJob | null;
+}
+
+const ARCHIVE_PATH = "/api/archive-backfill";
+
+export async function fetchArchiveStatus(signal: AbortSignal): Promise<ArchiveStatus> {
+  const response = await fetch(`${BASE}${ARCHIVE_PATH}`, { signal, cache: "no-store" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+export async function startArchive(request: ArchiveRequest): Promise<ArchiveJob> {
+  const response = await fetch(`${BASE}${ARCHIVE_PATH}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Smalog-Archive": "start" },
+    body: JSON.stringify(request),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error ?? `HTTP ${response.status}`);
+  }
+  return response.json();
 }

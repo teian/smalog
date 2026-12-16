@@ -3,6 +3,8 @@
 //! (`/healthz`, `/status`, `/api/*`, and the embedded UI on `--features
 //! ui`).
 
+mod archive_jobs;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::applog::{LogBuffer, LogLevel, LogQuery};
 use crate::config::{Config, InverterCommunication, InverterConfig};
@@ -26,7 +28,7 @@ use crate::daylight;
 use crate::diagnostics::{CollectorSink, DiagnosticsWriter, RingBounds, Shutdown, WriteQueue};
 use crate::error::Result;
 use crate::query_support::QuerySupport;
-use crate::storage::Db;
+use crate::storage::{local_day_utc_bounds, Db};
 use smalog_connection::{
     BluetoothConnection, Collector, Connection, PollOptions, SpeedwireConnection,
     SpeedwireInverterSpec,
@@ -58,6 +60,7 @@ struct InverterStatus {
 
 pub struct Service {
     config: Config,
+    archive_transport: Arc<tokio::sync::Mutex<()>>,
     alerts: Option<crate::alerts::Monitor>,
     tz: Tz,
     collectors: Vec<ConfiguredCollector>,
@@ -124,6 +127,7 @@ impl Service {
         };
         Ok(Service {
             config,
+            archive_transport: Arc::new(tokio::sync::Mutex::new(())),
             alerts: None,
             tz,
             collectors,
@@ -272,12 +276,19 @@ impl Service {
         if let Some(addr) = self.config.service.listen {
             let state = ApiState {
                 status: self.status.clone(),
+                archive_jobs: Some(Arc::new(archive_jobs::ArchiveJobs::new(
+                    self.config.clone(),
+                    self.db.clone(),
+                    self.tz,
+                    self.archive_transport.clone(),
+                ))),
                 db: self.db.clone(),
                 tz: self.tz,
                 diagnostics: self.diagnostics.clone(),
                 transmission_ring: self.transmission_ring,
                 log_buffer: self.log_buffer.clone(),
                 show_temperature: self.config.service.show_temperature,
+                poll_interval_ms: self.config.service.interval as i64 * 1000,
             };
             tokio::spawn(async move {
                 if let Err(e) = serve_http(addr, state).await {
@@ -342,6 +353,12 @@ impl Service {
             return;
         }
 
+        let transport = self.archive_transport.clone();
+        let Ok(_transport) = transport.try_lock() else {
+            debug!("scheduled poll skipped while an archive job owns the transport");
+            return;
+        };
+
         // Daily housekeeping (month + event archive) on the first tick
         // of each local day.
         let today = Utc::now().with_timezone(&self.tz).date_naive();
@@ -351,7 +368,10 @@ impl Service {
             None
         };
 
-        let observed_at = UnixSeconds::new(Utc::now().timestamp());
+        let poll_started_at = Utc::now();
+        self.diagnostics
+            .begin_poll(poll_started_at.timestamp_millis());
+        let observed_at = UnixSeconds::new(poll_started_at.timestamp());
         let mut status_cycle = PollCycleObservation {
             observed_at,
             inverters: Vec::new(),
@@ -655,6 +675,7 @@ fn next_tick_in(interval: u64) -> u64 {
 #[derive(Clone)]
 struct ApiState {
     status: Arc<RwLock<Status>>,
+    archive_jobs: Option<Arc<archive_jobs::ArchiveJobs>>,
     db: Arc<Db>,
     tz: Tz,
     diagnostics: Arc<WriteQueue>,
@@ -664,6 +685,7 @@ struct ApiState {
     /// without a temperature sensor answer "LRI not available", and a column
     /// of dashes for every reading is noise the operator can switch off.
     show_temperature: bool,
+    poll_interval_ms: i64,
 }
 
 impl ApiState {
@@ -672,12 +694,14 @@ impl ApiState {
     fn for_tests(db: Arc<Db>, tz: Tz) -> ApiState {
         ApiState {
             status: Arc::new(RwLock::new(Status::default())),
+            archive_jobs: None,
             db,
             tz,
             diagnostics: WriteQueue::new(crate::diagnostics::QUEUE_CAPACITY),
             transmission_ring: RingBounds::new(48, 50_000),
             log_buffer: LogBuffer::new(48, 50_000),
             show_temperature: true,
+            poll_interval_ms: 300_000,
         }
     }
 }
@@ -762,7 +786,7 @@ fn log_http_endpoints(addr: std::net::SocketAddr) {
 
 /// The HTTP server (axum): health, live status, history and inverter list;
 /// plus the embedded dashboard as a fallback when built `--features ui`.
-async fn serve_http(addr: std::net::SocketAddr, state: ApiState) -> Result<()> {
+fn http_router(state: ApiState) -> Router {
     #[allow(unused_mut)]
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -774,11 +798,20 @@ async fn serve_http(addr: std::net::SocketAddr, state: ApiState) -> Result<()> {
         .route("/api/transmissions", get(transmissions_handler))
         .route("/api/logs", get(logs_handler))
         .layer(tower_http::cors::CorsLayer::permissive())
+        .route(
+            "/api/archive-backfill",
+            get(archive_jobs::status).post(archive_jobs::start),
+        )
         .with_state(state);
     #[cfg(feature = "ui")]
     {
         app = app.fallback(ui::static_handler);
     }
+    app
+}
+
+async fn serve_http(addr: std::net::SocketAddr, state: ApiState) -> Result<()> {
+    let app = http_router(state);
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -910,7 +943,10 @@ async fn transmissions_handler(
     };
     let cursor = entries.first().map(|entry| entry.sequence);
     let dropped = state.diagnostics.dropped();
-    let entries: Vec<Value> = entries.iter().map(transmission_json).collect();
+    let entries: Vec<Value> = entries
+        .iter()
+        .map(|entry| transmission_json(entry, state.poll_interval_ms))
+        .collect();
     Json(json!({
         "entries": entries,
         "envelope": ring_envelope(state.transmission_ring, stats, cursor, dropped),
@@ -918,11 +954,18 @@ async fn transmissions_handler(
     .into_response()
 }
 
-fn transmission_json(entry: &storage_diagnostics::StoredTransmission) -> Value {
+fn transmission_json(
+    entry: &storage_diagnostics::StoredTransmission,
+    poll_interval_ms: i64,
+) -> Value {
     let row = &entry.row;
     json!({
         "sequence": entry.sequence,
         "occurredAt": row.occurred_at_ms,
+        "roundStartedAt": row.poll_started_at_ms.unwrap_or_else(|| {
+            row.occurred_at_ms.div_euclid(poll_interval_ms) * poll_interval_ms
+        }),
+        "roundEstimated": row.poll_started_at_ms.is_none(),
         "target": row.target,
         "transport": row.transport,
         "protocol": row.protocol,
@@ -935,6 +978,7 @@ fn transmission_json(entry: &storage_diagnostics::StoredTransmission) -> Value {
         "outcome": row.outcome,
         "error": row.error,
         "detail": row.detail,
+        "readings": row.readings,
         "devices": row.devices.iter().map(|device| json!({
             "serial": device.serial_number,
             "frames": device.frame_count,
@@ -1109,19 +1153,32 @@ async fn diagnostics_handler(
 ) -> Response {
     use chrono::{TimeZone, Timelike};
 
+    let today = Utc::now().with_timezone(&state.tz).date_naive();
     let date = match parse_history_date(params.date.as_deref()) {
-        Ok(date) => date.unwrap_or_else(|| Utc::now().with_timezone(&state.tz).date_naive()),
+        Ok(date) => date.unwrap_or(today),
         Err(error) => {
             return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response();
         }
     };
-    let start = local_day_start(state.tz, date);
-    let samples = match state
-        .db
-        .diagnostic_samples(start, start + 86_400, params.serial)
-        .await
-    {
+    let (start, end) = match local_day_utc_bounds(state.tz, date) {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let samples = match state.db.diagnostic_samples(start, end, params.serial).await {
         Ok(samples) => samples,
+        Err(error) => return api_error(error),
+    };
+    let daily_yields = match state.db.daily_yield(start, end, params.serial).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(_, serial, energy_wh)| (serial, energy_wh))
+            .collect::<BTreeMap<_, _>>(),
         Err(error) => return api_error(error),
     };
     let latest_samples = match state.db.latest_diagnostic_samples(params.serial).await {
@@ -1144,6 +1201,16 @@ async fn diagnostics_handler(
                 .iter()
                 .filter(|sample| sample.serial == detail.serial)
                 .collect::<Vec<_>>();
+            let measured_daily_energy = inverter_samples
+                .iter()
+                .rev()
+                .find_map(|sample| sample.energy_today_wh);
+            let stored_daily_energy = daily_yields.get(&detail.serial).copied();
+            let daily_energy = if date == today {
+                measured_daily_energy.or(stored_daily_energy)
+            } else {
+                stored_daily_energy.or(measured_daily_energy)
+            };
             let latest_sample = latest_samples
                 .iter()
                 .find(|sample| sample.serial == detail.serial);
@@ -1204,6 +1271,7 @@ async fn diagnostics_handler(
                 "model": detail.model,
                 "firmware": detail.firmware,
                 "status": detail.status,
+                "dailyEnergy": daily_energy.map(|wh| wh as f64 / 1000.0),
                 "totalEnergy": detail.total_energy_wh as f64 / 1000.0,
                 "operatingTime": detail.operating_time_hours,
                 "feedInTime": detail.feed_in_time_hours,
@@ -1394,7 +1462,21 @@ async fn build_history(
     // Single series (aggregate across inverters, or one inverter).
     let (unit, buckets): (&str, BTreeMap<String, f64>) = match range {
         "day" => {
-            let start = local_day_start(tz, selected_day);
+            let (start, end) = local_day_utc_bounds(tz, selected_day)?;
+            let previous_day = selected_day
+                .pred_opt()
+                .expect("history date has a predecessor");
+            let next_day = selected_day
+                .succ_opt()
+                .expect("validated local day has a successor");
+            let yields = daily_energy_buckets(db, tz, previous_day, next_day, serial).await?;
+            let previous_energy = yields
+                .get(&previous_day.to_string())
+                .copied()
+                .unwrap_or_default();
+            let archived_energy = (selected_day < today)
+                .then(|| yields.get(&selected_day.to_string()).copied())
+                .flatten();
 
             if serial.is_none() {
                 let mut merged_rows = BTreeMap::new();
@@ -1405,8 +1487,9 @@ async fn build_history(
                 // The aggregate view has no temperature series of its own;
                 // averaging sensors across inverters would invent a reading.
                 let total_rows = build_day_metric_rows(
-                    db.day_metrics(start, start + 86_400, None).await?,
-                    db.day_power(start, start + 86_400, None).await?,
+                    db.day_metrics(start, end, None).await?,
+                    db.day_power(start, end, None).await?,
+                    db.day_energy_counters(start, end, None).await?,
                     tz,
                     false,
                 );
@@ -1442,9 +1525,9 @@ async fn build_history(
                     let power_key = format!("inverter_{inverter_serial}_power");
                     let energy_key = format!("inverter_{inverter_serial}_energy");
                     let rows = build_day_metric_rows(
-                        db.day_metrics(start, start + 86_400, Some(inverter_serial))
-                            .await?,
-                        db.day_power(start, start + 86_400, Some(inverter_serial))
+                        db.day_metrics(start, end, Some(inverter_serial)).await?,
+                        db.day_power(start, end, Some(inverter_serial)).await?,
+                        db.day_energy_counters(start, end, Some(inverter_serial))
                             .await?,
                         tz,
                         show_temperature,
@@ -1472,9 +1555,13 @@ async fn build_history(
                     .into_values()
                     .map(Value::Object)
                     .collect::<Vec<_>>();
-                let previous_energy = previous_day_energy(db, tz, selected_day, serial).await?;
-                let summary =
-                    build_day_summary(&rows, &total_power_key, &total_energy_key, previous_energy);
+                let summary = build_day_summary(
+                    &rows,
+                    &total_power_key,
+                    &total_energy_key,
+                    previous_energy,
+                    archived_energy,
+                );
                 let mut response = json!({
                     "range": range,
                     "date": selected_day.to_string(),
@@ -1490,11 +1577,12 @@ async fn build_history(
                 return Ok(response);
             }
 
-            let samples = db.day_metrics(start, start + 86_400, serial).await?;
-            let power = db.day_power(start, start + 86_400, serial).await?;
-            let rows = build_day_metric_rows(samples, power, tz, show_temperature);
-            let previous_energy = previous_day_energy(db, tz, selected_day, serial).await?;
-            let summary = build_day_summary(&rows, "power", "energy", previous_energy);
+            let samples = db.day_metrics(start, end, serial).await?;
+            let power = db.day_power(start, end, serial).await?;
+            let counters = db.day_energy_counters(start, end, serial).await?;
+            let rows = build_day_metric_rows(samples, power, counters, tz, show_temperature);
+            let summary =
+                build_day_summary(&rows, "power", "energy", previous_energy, archived_energy);
 
             let mut response = json!({
                 "range": range,
@@ -1759,28 +1847,12 @@ fn build_month_summary(buckets: &BTreeMap<String, f64>, previous_total: f64) -> 
     })
 }
 
-async fn previous_day_energy(
-    db: &Db,
-    tz: Tz,
-    selected_day: NaiveDate,
-    serial: Option<u32>,
-) -> Result<f64> {
-    use chrono::Duration;
-
-    let previous_day = selected_day - Duration::days(1);
-    Ok(
-        daily_energy_buckets(db, tz, previous_day, selected_day, serial)
-            .await?
-            .values()
-            .sum(),
-    )
-}
-
 fn build_day_summary(
     rows: &[Value],
     power_key: &str,
     energy_key: &str,
     previous_energy: f64,
+    archived_energy: Option<f64>,
 ) -> Value {
     let power_values = rows
         .iter()
@@ -1792,10 +1864,13 @@ fn build_day_summary(
     } else {
         power_values.iter().sum::<f64>() / power_values.len() as f64
     };
-    let total_energy = rows
-        .iter()
-        .filter_map(|row| row[energy_key].as_f64())
-        .fold(0.0_f64, f64::max);
+    let total_energy = archived_energy
+        .or_else(|| {
+            rows.iter()
+                .filter_map(|row| row[energy_key].as_f64())
+                .reduce(f64::max)
+        })
+        .unwrap_or_default();
     let change_percent =
         (previous_energy > 0.0).then(|| (total_energy - previous_energy) / previous_energy * 100.0);
 
@@ -1919,7 +1994,7 @@ type DeviceMetric = (i64, i64, Option<f32>);
 type DeviceMetricSlots = BTreeMap<i64, BTreeMap<u32, DeviceMetric>>;
 
 fn merge_inverter_day_rows(
-    merged: &mut BTreeMap<String, Map<String, Value>>,
+    merged: &mut BTreeMap<(Option<i64>, String), Map<String, Value>>,
     rows: Vec<Value>,
     power_key: &str,
     energy_key: &str,
@@ -1931,11 +2006,14 @@ fn merge_inverter_day_rows(
         let Some(label) = row.get("label").and_then(Value::as_str) else {
             continue;
         };
-        let target = merged.entry(label.to_string()).or_insert_with(|| {
-            let mut row = Map::new();
-            row.insert("label".into(), json!(label));
-            row
-        });
+        let timestamp = row.get("timestamp").and_then(Value::as_i64);
+        let target = merged
+            .entry((timestamp, label.to_string()))
+            .or_insert_with(|| {
+                let mut row = Map::new();
+                row.insert("label".into(), json!(label));
+                row
+            });
         if let Some(power) = row.get("power") {
             target.insert(power_key.into(), power.clone());
         }
@@ -1973,6 +2051,7 @@ fn day_series(show_temperature: bool) -> Vec<Value> {
 fn build_day_metric_rows(
     samples: Vec<DayMetricSample>,
     power_samples: Vec<DayPowerSample>,
+    energy_counters: Vec<(i64, u32, i64)>,
     tz: Tz,
     show_temperature: bool,
 ) -> Vec<Value> {
@@ -1998,10 +2077,27 @@ fn build_day_metric_rows(
         *archive_power.entry(ts).or_default() += power;
     }
 
+    let mut archive_energy = BTreeMap::<i64, BTreeMap<u32, i64>>::new();
+    let mut previous_counters = BTreeMap::<u32, i64>::new();
+    for (slot, device, counter) in energy_counters {
+        // Count only production observed between two counters on this day.
+        // A reset starts a new segment and never subtracts produced energy.
+        let delta = previous_counters
+            .insert(device, counter)
+            .map_or(0, |previous| counter.saturating_sub(previous).max(0));
+        archive_energy
+            .entry(slot)
+            .or_default()
+            .insert(device, delta);
+    }
+    for &slot in archive_power.keys().chain(archive_energy.keys()) {
+        device_slots.entry(slot).or_default();
+    }
+
     #[derive(Default)]
     struct PlantSlot {
         power_w: i64,
-        energy_wh: i64,
+        energy_wh: Option<i64>,
         temperature_sum: f64,
         temperature_count: u32,
     }
@@ -2015,12 +2111,24 @@ fn build_day_metric_rows(
 
     let mut plant_slots: BTreeMap<i64, PlantSlot> = BTreeMap::new();
     let mut latest: BTreeMap<u32, LastSample> = BTreeMap::new();
+    let mut chart_energy = BTreeMap::<u32, i64>::new();
+    let mut archive_totals = BTreeMap::<u32, i64>::new();
     for (slot, samples) in device_slots {
+        if let Some(deltas) = archive_energy.get(&slot) {
+            for (&device, &delta) in deltas {
+                let total = archive_totals.entry(device).or_default();
+                *total = total.saturating_add(delta);
+                let energy = chart_energy.entry(device).or_default();
+                *energy = (*energy).max(*total);
+            }
+        }
         for (device, (power, energy, temperature)) in samples {
             let energy = latest
                 .get(&device)
                 .map(|previous| previous.energy_wh.max(energy))
                 .unwrap_or(energy);
+            let displayed = chart_energy.entry(device).or_default();
+            *displayed = (*displayed).max(energy);
             latest.insert(
                 device,
                 LastSample {
@@ -2034,10 +2142,6 @@ fn build_day_metric_rows(
 
         let point = plant_slots.entry(slot).or_default();
         for sample in latest.values() {
-            // EToday is cumulative, so it remains part of the plant total
-            // after an inverter stops answering near sunset.
-            point.energy_wh += sample.energy_wh;
-
             // Instantaneous values may bridge one missed poll only.
             if slot - sample.slot <= 300 {
                 point.power_w += sample.power_w;
@@ -2047,6 +2151,7 @@ fn build_day_metric_rows(
                 }
             }
         }
+        point.energy_wh = (!chart_energy.is_empty()).then(|| chart_energy.values().sum());
     }
 
     plant_slots
@@ -2057,9 +2162,10 @@ fn build_day_metric_rows(
                 .then(|| point.temperature_sum / point.temperature_count as f64);
             let power_w = archive_power.get(&ts).copied().unwrap_or(point.power_w);
             let mut row = json!({
+                "timestamp": ts,
                 "label": format!("{:02}:{:02}", t.hour(), t.minute()),
                 "power": power_w as f64 / 1000.0,
-                "energy": point.energy_wh as f64 / 1000.0,
+                "energy": point.energy_wh.map(|wh| wh as f64 / 1000.0),
             });
             if show_temperature {
                 row["temperature"] = json!(temperature);
@@ -2133,12 +2239,12 @@ mod tests {
 
     use axum::body::to_bytes;
     use axum::extract::{Query, State};
-    use serde_json::{json, Map, Value};
+    use serde_json::{json, Value};
 
     use crate::config::Config;
     use crate::domain::{
         CanonicalText, InverterIdentity, InverterMeasurement, MilliVolts, Milliamperes,
-        MpptMeasurement, UnixSeconds, Watts,
+        MpptMeasurement, UnixSeconds, WattHours, Watts,
     };
     use crate::storage::{local_day_utc_bounds, Db};
     use smalog_observation::{
@@ -2253,6 +2359,8 @@ mod tests {
         let rows: Vec<storage_diagnostics::TransmissionRow> = (0..count)
             .map(|i| storage_diagnostics::TransmissionRow {
                 occurred_at_ms: 1_000 + i,
+                poll_started_at_ms: (i >= 3).then_some(995),
+                readings: vec!["#11 · AC total power = 0 W".to_owned()],
                 target: if i % 2 == 0 { "eth" } else { "bt" }.to_owned(),
                 transport: "ethernet".to_owned(),
                 protocol: "sma_data_2_plus".to_owned(),
@@ -2428,7 +2536,13 @@ mod tests {
         let entries = body["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 5);
         assert_eq!(entries[0]["occurredAt"], 1_004);
+        assert_eq!(entries[0]["roundStartedAt"], 995);
+        assert_eq!(entries[1]["roundStartedAt"], 995);
+        assert_eq!(entries[0]["roundEstimated"], false);
+        assert_eq!(entries[2]["roundStartedAt"], 0);
+        assert_eq!(entries[2]["roundEstimated"], true);
         assert_eq!(entries[0]["requestKind"], "spot.ac_power");
+        assert_eq!(entries[0]["readings"][0], "#11 · AC total power = 0 W");
         assert_eq!(entries[0]["command"], 0x5100_0200);
         assert_eq!(entries[0]["devices"][0]["serial"], 11);
         let envelope = &body["envelope"];
@@ -2645,7 +2759,7 @@ mod tests {
                 grid_frequency: None,
                 grid_import_power: None,
                 grid_export_power: None,
-                energy_today: None,
+                energy_today: (index < 4).then(|| WattHours::new(index as i64 * 750)),
                 energy_total: None,
                 operating_time: None,
                 feed_in_time: None,
@@ -2695,6 +2809,7 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         let inverter = &body["inverters"][0];
+        assert_eq!(inverter["dailyEnergy"], json!(2.25));
         let rows = inverter["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0]["mppts"], json!([]));
@@ -2799,6 +2914,111 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn verify_archive_backfill(database_url: &str) {
+        use smalog_observation::{InverterDailyYield, InverterEnergySample};
+
+        let tz = Tz::Europe__Berlin;
+        let db = Db::connect(database_url, tz).await.unwrap();
+        let day = date(2025, 10, 26);
+        let (start, end) = local_day_utc_bounds(tz, day).unwrap();
+        let preview = Db::open_archive_preview(database_url, tz).await.unwrap();
+        assert!(preview
+            .archive_energy_coverage(42, start, end)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let samples = [
+            InverterEnergySample {
+                measured_at: UnixSeconds::new(start + 300),
+                total_energy: WattHours::new(1_000),
+                power: Watts::new(0),
+            },
+            InverterEnergySample {
+                measured_at: UnixSeconds::new(end - 300),
+                total_energy: WattHours::new(1_100),
+                power: Watts::new(1_200),
+            },
+        ];
+        let (left, right) = tokio::join!(
+            db.import_archive_energy(42, &samples),
+            db.import_archive_energy(42, &samples),
+        );
+        let left = left.unwrap();
+        let right = right.unwrap();
+        assert_eq!(left.inserted + right.inserted, 2);
+        assert_eq!(left.matched + right.matched, 2);
+        assert!(preview.import_archive_energy(43, &samples).await.is_err());
+        let conflict = InverterEnergySample {
+            power: Watts::new(1),
+            ..samples[0].clone()
+        };
+        assert_eq!(
+            db.import_archive_energy(42, &[conflict])
+                .await
+                .unwrap()
+                .conflicts,
+            1
+        );
+
+        let yields = [(
+            day,
+            InverterDailyYield {
+                measured_at: UnixSeconds::new(start),
+                total_energy: WattHours::new(1_100),
+                daily_energy: WattHours::new(100),
+            },
+        )];
+        assert_eq!(
+            db.import_archive_yield(42, &yields).await.unwrap().inserted,
+            1
+        );
+        assert_eq!(
+            db.import_archive_yield(42, &yields).await.unwrap().matched,
+            1
+        );
+        db.rebuild_daily_yields(42, day, day.succ_opt().unwrap(), end + 1)
+            .await
+            .unwrap();
+
+        let state = ApiState::for_tests(Arc::new(db), tz);
+        let daily = day_history_response(state.clone(), day).await;
+        assert_eq!(daily["summary"]["totalEnergy"], 0.1);
+        assert_eq!(daily["rows"][0]["power"], 0.0);
+        assert_eq!(daily["rows"][1]["power"], 1.2);
+        assert_eq!(daily["rows"][1]["label"], "23:55");
+        assert_eq!(daily["rows"][0]["energy"], 0.0);
+        assert_eq!(daily["rows"][1]["energy"], 0.1);
+        let month = history_response(state, "month", None, Some("2025-10"), None).await;
+        assert_eq!(month["summary"]["total"], 0.1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_backfill_preserves_conflicts_and_exposes_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("archive.db").display());
+        verify_archive_backfill(&url).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_backfill_preserves_conflicts_and_exposes_history() {
+        let Ok(url) = std::env::var("SMALOG_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let schema = format!("archive_history_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        verify_archive_backfill(&format!("{url}{separator}options=-csearch_path%3D{schema}")).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     async fn seed_statistics_inverter(pool: &sqlx::SqlitePool, date: NaiveDate) -> (i64, i64, i64) {
@@ -3196,6 +3416,7 @@ mod tests {
                 (300, 1, 1_500, 11_000, Some(21.0)),
             ],
             vec![(0, 1, 900), (0, 2, 1_800), (300, 1, 1_400)],
+            vec![],
             Tz::UTC,
             true,
         );
@@ -3213,7 +3434,7 @@ mod tests {
         let samples = vec![(0, 1, 1_000, 10_000, Some(20.0))];
         let power = vec![(0, 1, 900)];
 
-        let shown = build_day_metric_rows(samples.clone(), power.clone(), Tz::UTC, true);
+        let shown = build_day_metric_rows(samples.clone(), power.clone(), vec![], Tz::UTC, true);
         assert_eq!(shown[0]["temperature"], 20.0);
         assert_eq!(
             crate::service::day_keys(true),
@@ -3223,7 +3444,7 @@ mod tests {
 
         // Off: the field is absent rather than null, so the dashboard has no
         // column to draw and no dashes to fill it with.
-        let hidden = build_day_metric_rows(samples, power, Tz::UTC, false);
+        let hidden = build_day_metric_rows(samples, power, vec![], Tz::UTC, false);
         assert!(hidden[0].get("temperature").is_none());
         assert_eq!(crate::service::day_keys(false), vec!["power", "energy"]);
         assert_eq!(crate::service::day_series(false).len(), 2);
@@ -3231,7 +3452,7 @@ mod tests {
 
     #[test]
     fn inverter_day_rows_keep_each_inverters_series_separate() {
-        let mut merged: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        let mut merged = BTreeMap::new();
         merge_inverter_day_rows(
             &mut merged,
             vec![json!({ "label": "10:30", "power": 1.25, "energy": 4.5 })],
@@ -3245,7 +3466,9 @@ mod tests {
             "inverter_2_energy",
         );
 
-        let row = merged.get("10:30").expect("merged time slot");
+        let row = merged
+            .get(&(None, "10:30".into()))
+            .expect("merged time slot");
         assert_eq!(row["inverter_1_power"], 1.25);
         assert_eq!(row["inverter_1_energy"], 4.5);
         assert_eq!(row["inverter_2_power"], 2.75);
@@ -3262,6 +3485,7 @@ mod tests {
             "total_power",
             "total_energy",
             12.0,
+            None,
         );
 
         assert_eq!(summary["totalEnergy"], 15.0);

@@ -50,6 +50,7 @@ export function inverterDiagnostics(
     model: "Sunny Test",
     firmware: "1.0",
     status: "OK",
+    dailyEnergy: 5.25,
     totalEnergy: 12_345,
     operatingTime: 1_000,
     feedInTime: 900,
